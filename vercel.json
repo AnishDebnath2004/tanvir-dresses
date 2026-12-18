@@ -1,24 +1,30 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": null,
-  "buildCommand": "rm -rf public && mkdir -p public && cp -r static public/static",
-  "outputDirectory": "public",
-  "rewrites": [
+  "builds": [
     {
-      "source": "/api/:path*",
-      "destination": "/api/index?__path=/api/:path*"
+      "src": "static/**",
+      "use": "@vercel/static"
     },
     {
-      "source": "/static/uploads/:path*",
-      "destination": "/api/index?__path=/static/uploads/:path*"
+      "src": "api/index.py",
+      "use": "@vercel/python"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/api/(.*)",
+      "dest": "/api/index.py?__path=/api/$1"
     },
     {
-      "source": "/",
-      "destination": "/static/index.html"
+      "src": "/static/uploads/(.*)",
+      "dest": "/api/index.py?__path=/static/uploads/$1"
     },
     {
-      "source": "/((?!api/|static/).*)",
-      "destination": "/static/index.html"
+      "handle": "filesystem"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/static/index.html"
     }
   ]
 }
