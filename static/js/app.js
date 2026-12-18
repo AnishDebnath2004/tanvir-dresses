@@ -184,21 +184,12 @@
   // Categories & Filters
   // ---------------------------------------------------------------------------
   function renderCategoryControls() {
-    const bar = $("categoryBar");
     const strip = $("categoryStrip");
     const sideCats = $("filterCategoryList");
     const countLabel = $("categoryCountLabel");
     if (countLabel) {
       countLabel.textContent = `${state.categories.length} curated collections`;
     }
-
-    const tabsHtml = [
-      `<button type="button" class="cat-tab ${state.filters.category === "all" ? "active" : ""}" data-cat="all">All Products</button>`,
-      ...state.categories.map(
-        (c) => `<button type="button" class="cat-tab ${state.filters.category === c.slug ? "active" : ""}" data-cat="${esc(c.slug)}">${esc(c.name)}</button>`
-      ),
-    ];
-    bar.innerHTML = tabsHtml.join("");
 
     strip.innerHTML = state.categories
       .map(
