@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TANVIR DRESSES — Lowest Prices, Best Quality Shopping & Reselling</title>
+  <link rel="icon" type="image/png" href="/static/images/tanvir-dresses-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <!-- Main Sticky Header -->
+  <header class="site-header">
+    <div class="container header-main">
+      <a href="#home" class="brand-logo" id="brandLogo" aria-label="TANVIR DRESSES Home">
+        <img src="/static/images/tanvir-dresses-logo.png" alt="TANVIR DRESSES" class="brand-logo-img" />
+      </a>
+
+      <div class="search-wrap" id="searchWrap">
+        <span class="search-icon" aria-hidden="true">🔍</span>
+        <input
+          type="search"
+          id="searchInput"
+          class="search-input"
+          placeholder="Try Saree, Kurti, Dress, Shirt or Product Code..."
+          autocomplete="off"
+          aria-label="Search products"
+        />
+        <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">✕</button>
+        <div id="searchDropdown" class="search-dropdown hidden"></div>
+      </div>
+
+      <nav class="header-actions" aria-label="Primary Actions">
+        <button type="button" class="nav-action-btn" id="navSupplierBtn">
+          <span class="nav-icon">🏪</span>
+          <span class="nav-label">Supplier Hub</span>
+        </button>
+        <button type="button" class="nav-action-btn" id="navOrdersBtn">
+          <span class="nav-icon">📦</span>
+          <span class="nav-label">Orders</span>
+        </button>
+        <button type="button" class="nav-action-btn" id="navWishlistBtn">
+          <span class="nav-icon">♡</span>
+          <span class="nav-label">Wishlist</span>
+          <span class="badge-pill hidden" id="wishlistBadge">0</span>
+        </button>
+        <button type="button" class="nav-action-btn" id="navProfileBtn">
+          <span class="nav-icon">👤</span>
+          <span class="nav-label" id="navProfileLabel">Sign In</span>
+        </button>
+        <button type="button" class="nav-action-btn nav-cart-btn" id="navCartBtn">
+          <span class="nav-icon">🛍️</span>
+          <span class="nav-label">Bag</span>
+          <span class="badge-pill" id="cartBadge">0</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Category Bar -->
+    <div class="category-bar">
+      <div class="container category-bar-inner" id="categoryBar"></div>
+    </div>
+  </header>
+
+  <!-- Main SPA View Container -->
+  <main id="appMain" class="app-main">
+    <!-- Storefront View -->
+    <section id="viewHome" class="view-section">
+      <!-- Hero Banner -->
+      <div class="container">
+        <div class="hero-banner">
+          <div class="hero-content">
+            <div class="hero-kicker">✨ Smart Social Shopping & Zero-Investment Reselling</div>
+            <h1>Lowest Prices<br />Best Quality Shopping</h1>
+            <div class="hero-perks">
+              <span class="perk-pill">🚚 Free Delivery</span>
+              <span class="perk-pill">💵 Cash on Delivery</span>
+              <span class="perk-pill">↩️ 7-Day Easy Returns</span>
+            </div>
+            <div class="hero-cta-row">
+              <button type="button" class="btn btn-primary btn-lg" id="heroShopBtn">Explore Catalog</button>
+              <button type="button" class="btn btn-outline-light btn-lg" id="heroSupplierBtn">Sell at 0% Commission</button>
+            </div>
+          </div>
+          <div class="hero-media">
+            <img src="/static/images/hero-banner.jpg" alt="Ethnic and casual fashion collection on TANVIR DRESSES" />
+          </div>
+        </div>
+
+        <!-- Category Quick Strip -->
+        <div class="section-head">
+          <h2>Shop by Category</h2>
+          <span class="muted-text" id="categoryCountLabel">4 curated collections</span>
+        </div>
+        <div class="category-strip" id="categoryStrip"></div>
+
+        <!-- Active Shop / Filter Banner -->
+        <div id="sellerFilterBanner" class="seller-banner hidden"></div>
+
+        <!-- Catalog Layout: Filters + Product Grid -->
+        <div class="catalog-layout" id="catalogAnchor">
+          <aside class="filter-sidebar" id="filterSidebar">
+            <div class="filter-header">
+              <div>
+                <h3>Filters</h3>
+                <p class="muted-text" id="activeFilterCount">No filters applied</p>
+              </div>
+              <button type="button" class="btn-link" id="clearFiltersBtn">Clear All</button>
+            </div>
+
+            <div class="filter-group">
+              <h4>Category</h4>
+              <div id="filterCategoryList" class="filter-chip-list"></div>
+            </div>
+
+            <div class="filter-group" id="filterSubcategoryGroup">
+              <h4>Subcategory</h4>
+              <div id="filterSubcategoryList" class="filter-chip-list"></div>
+            </div>
+
+            <div class="filter-group">
+              <h4>Price Range</h4>
+              <div class="filter-chip-list" id="pricePresetList">
+                <button type="button" class="chip-btn" data-min="" data-max="299">Under ₹299</button>
+                <button type="button" class="chip-btn" data-min="" data-max="499">Under ₹499</button>
+                <button type="button" class="chip-btn" data-min="500" data-max="999">₹500 – ₹999</button>
+                <button type="button" class="chip-btn" data-min="1000" data-max="">₹1,000+</button>
+              </div>
+              <div class="price-inputs">
+                <input type="number" id="minPriceInput" placeholder="Min ₹" min="0" />
+                <span>–</span>
+                <input type="number" id="maxPriceInput" placeholder="Max ₹" min="0" />
+                <button type="button" class="btn btn-sm btn-secondary" id="applyPriceBtn">Go</button>
+              </div>
+            </div>
+
+            <div class="filter-group">
+              <h4>Customer Rating</h4>
+              <div class="filter-chip-list" id="ratingFilterList">
+                <button type="button" class="chip-btn" data-rating="">All Ratings</button>
+                <button type="button" class="chip-btn" data-rating="4.0">4.0 ★ &amp; above</button>
+                <button type="button" class="chip-btn" data-rating="4.5">4.5 ★ &amp; above</button>
+              </div>
+            </div>
+
+            <div class="filter-group">
+              <h4>Discount</h4>
+              <div class="filter-chip-list" id="discountFilterList">
+                <button type="button" class="chip-btn" data-discount="">Any Discount</button>
+                <button type="button" class="chip-btn" data-discount="50">50% Off or more</button>
+                <button type="button" class="chip-btn" data-discount="60">60% Off or more</button>
+              </div>
+            </div>
+
+            <div class="filter-group">
+              <h4>TANVIR DRESSES Trust</h4>
+              <label class="toggle-check">
+                <input type="checkbox" id="mTrustedCheck" />
+                <span>TD-Trusted Quality Certified</span>
+              </label>
+              <label class="toggle-check">
+                <input type="checkbox" id="codCheck" />
+                <span>Cash on Delivery Available</span>
+              </label>
+            </div>
+          </aside>
+
+          <div class="catalog-main">
+            <div class="catalog-toolbar">
+              <div class="toolbar-left">
+                <button type="button" class="btn btn-secondary mobile-filter-btn" id="mobileFilterToggle">☰ Filters</button>
+                <span class="result-count" id="resultCountLabel">Loading products...</span>
+              </div>
+              <div class="toolbar-right">
+                <label for="sortSelect" class="muted-text">Sort by:</label>
+                <select id="sortSelect" class="sort-select">
+                  <option value="relevance">Relevance</option>
+                  <option value="newest">New Arrivals</option>
+                  <option value="price_asc">Price: Low to High</option>
+                  <option value="price_desc">Price: High to Low</option>
+                  <option value="rating">Customer Rating</option>
+                  <option value="discount">Highest Discount</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="activeChipsBar" class="active-chips-bar hidden"></div>
+            <div id="productGrid" class="product-grid"></div>
+            <div id="emptyCatalogState" class="empty-state hidden">
+              <div class="empty-emoji">🔎</div>
+              <h3>No matching products found</h3>
+              <p>Try clearing some filters or searching another keyword like Saree, Kurti, or Shirt.</p>
+              <button type="button" class="btn btn-primary" id="emptyResetBtn">Reset All Filters</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Product Detail View -->
+    <section id="viewProduct" class="view-section hidden">
+      <div class="container" id="productDetailContainer"></div>
+    </section>
+
+    <!-- Wishlist View -->
+    <section id="viewWishlist" class="view-section hidden">
+      <div class="container">
+        <div class="page-head">
+          <div>
+            <h2>My Wishlist</h2>
+            <p class="muted-text">Items you saved for later shopping or reselling</p>
+          </div>
+          <button type="button" class="btn btn-secondary" data-nav="home">← Continue Shopping</button>
+        </div>
+        <div id="wishlistGrid" class="product-grid"></div>
+      </div>
+    </section>
+
+    <!-- Orders View -->
+    <section id="viewOrders" class="view-section hidden">
+      <div class="container">
+        <div class="page-head">
+          <div>
+            <h2>My Orders &amp; Tracking</h2>
+            <p class="muted-text">Track real-time dispatch milestones, invoices &amp; reseller earnings</p>
+          </div>
+          <button type="button" class="btn btn-secondary" data-nav="home">← Back to Store</button>
+        </div>
+        <div id="ordersList" class="orders-list"></div>
+      </div>
+    </section>
+
+    <!-- Supplier Hub View -->
+    <section id="viewSupplier" class="view-section hidden">
+      <div class="container" id="supplierContainer"></div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Cart Drawer -->
+  <div id="cartDrawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="cartDrawer" class="cart-drawer hidden" aria-label="Shopping Bag">
+    <div class="drawer-head">
+      <h3>Shopping Bag <span id="drawerCartCount" class="muted-text"></span></h3>
+      <button type="button" class="icon-close" id="closeCartBtn" aria-label="Close bag">✕</button>
+    </div>
+    <div id="cartDrawerBody" class="drawer-body"></div>
+    <div id="cartDrawerFooter" class="drawer-footer"></div>
+  </aside>
+
+  <!-- Generic Modal (Auth, Checkout, Edit Product) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" id="modalDialog">
+      <div class="modal-head">
+        <h3 id="modalTitle">Modal</h3>
+        <button type="button" class="icon-close" id="closeModalBtn" aria-label="Close dialog">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <div class="brand-logo footer-brand">
+          <img src="/static/images/tanvir-dresses-logo.png" alt="TANVIR DRESSES" class="brand-logo-img" />
+        </div>
+        <p class="muted-text">India's value-first social commerce marketplace. Shop directly from factory suppliers or resell with zero investment.</p>
+      </div>
+      <div>
+        <h4>Shop</h4>
+        <ul>
+          <li><a href="#category/women-ethnic">Women Ethnic</a></li>
+          <li><a href="#category/women-western">Women Western</a></li>
+          <li><a href="#category/men">Men's Fashion</a></li>
+          <li><a href="#category/kids">Kids Wear</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Earn &amp; Sell</h4>
+        <ul>
+          <li><a href="#supplier">Supplier Hub (0% Commission)</a></li>
+          <li><a href="#home">Resell &amp; Earn Margin</a></li>
+          <li><a href="#orders">Track Your Orders</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Demo Accounts</h4>
+        <p class="muted-text">Buyer: <code>buyer@tanvirdresses.demo</code><br />Supplier: <code>supplier@tanvirdresses.demo</code><br />Password: <code>Demo@123</code></p>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 720" width="600" height="720">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2F5FA"/>
+      <stop offset="100%" stop-color="#E4EAF5"/>
+    </linearGradient>
+    <linearGradient id="denim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2D436B"/>
+      <stop offset="50%" stop-color="#203254"/>
+      <stop offset="100%" stop-color="#15223D"/>
+    </linearGradient>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4A689E" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#4A689E" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#101A2F" stop-opacity="0.3"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="720" fill="url(#bg)"/>
+  <ellipse cx="300" cy="645" rx="165" ry="22" fill="#C4CFDF" opacity="0.65"/>
+  <!-- Left and Right Legs -->
+  <path d="M185 110 L415 110 L435 245 L425 615 L335 620 L300 315 L265 620 L175 615 L165 245 Z" fill="url(#denim)"/>
+  <!-- Thigh Wash Highlight -->
+  <ellipse cx="235" cy="340" rx="28" ry="125" fill="url(#fade)"/>
+  <ellipse cx="365" cy="340" rx="28" ry="125" fill="url(#fade)"/>
+  <!-- Waistband -->
+  <rect x="183" y="106" width="234" height="36" rx="4" fill="#1B2A48" stroke="#D99B4E" stroke-width="2" stroke-dasharray="6,4"/>
+  <!-- Belt Loops -->
+  <rect x="208" y="104" width="12" height="40" rx="2" fill="#23365B"/>
+  <rect x="294" y="104" width="12" height="40" rx="2" fill="#23365B"/>
+  <rect x="380" y="104" width="12" height="40" rx="2" fill="#23365B"/>
+  <!-- Button & Fly Stitching -->
+  <circle cx="300" cy="124" r="9" fill="#C8934A" stroke="#8F6224" stroke-width="2"/>
+  <path d="M300 142 L300 242 Q300 260 282 266" fill="none" stroke="#D99B4E" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <!-- Front Pockets -->
+  <path d="M186 150 Q235 162 246 218" fill="none" stroke="#D99B4E" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <path d="M414 150 Q365 162 354 218" fill="none" stroke="#D99B4E" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <path d="M196 172 L228 172 L224 196 L194 196 Z" fill="#1B2A48" stroke="#D99B4E" stroke-width="2"/>
+  <!-- Rivets -->
+  <circle cx="244" cy="216" r="3.5" fill="#D49A4E"/>
+  <circle cx="356" cy="216" r="3.5" fill="#D49A4E"/>
+  <!-- Whiskers & Knee Creases -->
+  <path d="M200 218 Q245 225 270 236" stroke="#4D699D" stroke-width="2" fill="none" opacity="0.5"/>
+  <path d="M400 218 Q355 225 330 236" stroke="#4D699D" stroke-width="2" fill="none" opacity="0.5"/>
+  <path d="M195 415 Q225 422 252 415" stroke="#4D699D" stroke-width="2" fill="none" opacity="0.45"/>
+  <path d="M348 415 Q375 422 405 415" stroke="#4D699D" stroke-width="2" fill="none" opacity="0.45"/>
+  <!-- Hem Stitching -->
+  <line x1="176" y1="604" x2="264" y2="608" stroke="#D99B4E" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <line x1="336" y1="608" x2="424" y2="604" stroke="#D99B4E" stroke-width="2.5" stroke-dasharray="5,4"/>
+</svg>

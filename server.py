@@ -1,0 +1,191 @@
+"""Standalone threaded HTTP server for the TANVIR DRESSES web application."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from api_handlers import ApiError, handle_api_request
+from db import BASE_DIR, DEFAULT_DB_PATH
+from seed_data import seed_database
+
+STATIC_DIR = (BASE_DIR / "static").resolve()
+MAX_BODY_BYTES = 4 * 1024 * 1024
+
+# Ensure SVG and modern asset MIME types resolve cleanly on Windows
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
+
+def make_handler(db_path: Path):
+    """Create a request handler bound to a specific SQLite database path."""
+
+    class TanvirDressesRequestHandler(BaseHTTPRequestHandler):
+        server_version = "TanvirDressesHTTP/1.0"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Keep server stdout clean during test runs unless VERBOSE_HTTP=1
+            if os.environ.get("VERBOSE_HTTP") == "1":
+                super().log_message(format, *args)
+
+        def _send_json(
+            self,
+            status: int,
+            data: dict[str, Any],
+            cookies: list[tuple[str, str]] | None = None,
+        ) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            for name, val in cookies or []:
+                jar = SimpleCookie()
+                jar[name] = val
+                jar[name]["path"] = "/"
+                jar[name]["httponly"] = True
+                jar[name]["samesite"] = "Lax"
+                if val == "":
+                    jar[name]["max-age"] = 0
+                else:
+                    jar[name]["max-age"] = 60 * 60 * 24 * 14
+                self.send_header("Set-Cookie", jar[name].OutputString())
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_file(self, file_path: Path) -> None:
+            if not file_path.exists() or not file_path.is_file():
+                self._send_json(404, {"error": "File not found."})
+                return
+            data = file_path.read_bytes()
+            ctype, _ = mimetypes.guess_type(str(file_path))
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache" if file_path.suffix in (".html", ".js", ".css") else "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length_str = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_str)
+            except ValueError as exc:
+                raise ApiError(400, "Invalid Content-Length header.") from exc
+            if length <= 0:
+                return {}
+            if length > MAX_BODY_BYTES:
+                raise ApiError(413, "Request payload exceeds 4 MB limit.")
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ApiError(400, "Invalid JSON request body.") from exc
+            if not isinstance(parsed, dict):
+                raise ApiError(400, "JSON body must be an object.")
+            return parsed
+
+        def _dispatch_api(self, method: str) -> None:
+            parsed = urlparse(self.path)
+            try:
+                body = self._read_json_body() if method in ("POST", "PATCH", "PUT") else {}
+                status, data, cookies = handle_api_request(
+                    method=method,
+                    path=parsed.path,
+                    query_string=parsed.query,
+                    cookie_header=self.headers.get("Cookie"),
+                    body=body,
+                    db_path=db_path,
+                )
+                self._send_json(status, data, cookies)
+            except ApiError as err:
+                self._send_json(err.status, {"error": err.message})
+            except Exception as exc:
+                self._send_json(500, {"error": f"Internal server error: {exc}"})
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            req_path = parsed.path
+
+            if req_path.startswith("/api/"):
+                self._dispatch_api("GET")
+                return
+
+            if req_path == "/" or req_path == "/index.html":
+                self._send_file(STATIC_DIR / "index.html")
+                return
+
+            if req_path.startswith("/static/"):
+                rel = req_path[len("/static/"):].lstrip("/")
+                target = (STATIC_DIR / rel).resolve()
+                if not target.is_relative_to(STATIC_DIR):
+                    self._send_json(403, {"error": "Forbidden path."})
+                    return
+                self._send_file(target)
+                return
+
+            # SPA fallback for clean browser routes
+            self._send_file(STATIC_DIR / "index.html")
+
+        def do_POST(self) -> None:
+            if urlparse(self.path).path.startswith("/api/"):
+                self._dispatch_api("POST")
+            else:
+                self._send_json(404, {"error": "Not found."})
+
+        def do_PATCH(self) -> None:
+            if urlparse(self.path).path.startswith("/api/"):
+                self._dispatch_api("PATCH")
+            else:
+                self._send_json(404, {"error": "Not found."})
+
+        def do_DELETE(self) -> None:
+            if urlparse(self.path).path.startswith("/api/"):
+                self._dispatch_api("DELETE")
+            else:
+                self._send_json(404, {"error": "Not found."})
+
+    return TanvirDressesRequestHandler
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    db_path: str | Path | None = None,
+) -> ThreadingHTTPServer:
+    """Initialize database, seed demo data, and bind ThreadingHTTPServer."""
+    target_db = Path(db_path or DEFAULT_DB_PATH).resolve()
+    seed_database(target_db)
+    handler_cls = make_handler(target_db)
+    return ThreadingHTTPServer((host, port), handler_cls)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the TANVIR DRESSES Marketplace Server")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    parser.add_argument("--db", default=os.environ.get("TANVIR_DRESSES_DB") or os.environ.get("MEESHO_DB", str(DEFAULT_DB_PATH)))
+    args = parser.parse_args()
+
+    os.environ.setdefault("VERBOSE_HTTP", "1")
+    srv = create_server(host=args.host, port=args.port, db_path=args.db)
+    print(f"TANVIR DRESSES running at http://{args.host}:{srv.server_port}/")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server...")
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

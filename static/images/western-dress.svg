@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 720" width="600" height="720">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDF2F7"/>
+      <stop offset="100%" stop-color="#F7E6EF"/>
+    </linearGradient>
+    <linearGradient id="dressGrad" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#E79EB5"/>
+      <stop offset="55%" stop-color="#D77C9B"/>
+      <stop offset="100%" stop-color="#BC5D7F"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A6486A" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#903857" stop-opacity="0.4"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="720" fill="url(#bg)"/>
+  <ellipse cx="300" cy="645" rx="145" ry="20" fill="#D5B8C6" opacity="0.5"/>
+  <!-- Dress Hanger -->
+  <path d="M292 78 C292 60, 315 55, 315 72 C315 80, 300 84, 300 94" fill="none" stroke="#B78D56" stroke-width="6" stroke-linecap="round"/>
+  <path d="M205 135 Q300 90 395 135" fill="none" stroke="#C89E66" stroke-width="8" stroke-linecap="round"/>
+  <!-- Sleeves -->
+  <path d="M225 135 L165 230 L210 250 L245 190 Z" fill="#D87D9C"/>
+  <path d="M375 135 L435 230 L390 250 L355 190 Z" fill="#D87D9C"/>
+  <!-- Bodice Wrap -->
+  <path d="M225 135 L270 132 L305 235 L240 278 L225 190 Z" fill="url(#dressGrad)"/>
+  <path d="M375 135 L330 132 L285 250 L360 278 L375 190 Z" fill="#E395AF"/>
+  <!-- Waist Tie Belt -->
+  <rect x="236" y="268" width="128" height="22" rx="8" fill="#B45274"/>
+  <path d="M262 288 L235 362 L255 368 L280 290 Z" fill="#A64667"/>
+  <path d="M280 288 L295 348 L312 344 L296 288 Z" fill="#C46485"/>
+  <!-- Flowing Midi Skirt -->
+  <path d="M238 288 Q185 455 148 612 Q225 636 300 622 Q378 636 452 612 Q415 455 362 288 Z" fill="url(#dressGrad)"/>
+  <path d="M238 288 Q185 455 148 612 Q225 636 300 622 Q378 636 452 612 Q415 455 362 288 Z" fill="url(#shade)"/>
+  <!-- Pleats -->
+  <path d="M268 290 Q245 455 215 620" stroke="#9F3F60" stroke-width="3" fill="none" opacity="0.45"/>
+  <path d="M300 290 Q298 460 298 622" stroke="#9F3F60" stroke-width="3" fill="none" opacity="0.4"/>
+  <path d="M334 290 Q358 455 388 618" stroke="#9F3F60" stroke-width="3" fill="none" opacity="0.45"/>
+  <!-- Floral Print Motifs -->
+  <g fill="#FFF5F8" opacity="0.82">
+    <circle cx="255" cy="185" r="5"/><circle cx="265" cy="185" r="4"/><circle cx="260" cy="177" r="4"/>
+    <circle cx="332" cy="195" r="5"/><circle cx="342" cy="195" r="4"/><circle cx="337" cy="187" r="4"/>
+    <circle cx="235" cy="390" r="6"/><circle cx="247" cy="390" r="5"/><circle cx="241" cy="380" r="5"/>
+    <circle cx="345" cy="410" r="6"/><circle cx="357" cy="410" r="5"/><circle cx="351" cy="400" r="5"/>
+    <circle cx="285" cy="475" r="6"/><circle cx="297" cy="475" r="5"/><circle cx="291" cy="465" r="5"/>
+    <circle cx="205" cy="540" r="6"/><circle cx="217" cy="540" r="5"/><circle cx="211" cy="530" r="5"/>
+    <circle cx="375" cy="535" r="6"/><circle cx="387" cy="535" r="5"/><circle cx="381" cy="525" r="5"/>
+    <circle cx="315" cy="560" r="5"/><circle cx="326" cy="560" r="4"/><circle cx="320" cy="552" r="4"/>
+  </g>
+  <g fill="#7EA172" opacity="0.75">
+    <ellipse cx="246" cy="398" rx="6" ry="3" transform="rotate(-30 246 398)"/>
+    <ellipse cx="357" cy="418" rx="6" ry="3" transform="rotate(25 357 418)"/>
+    <ellipse cx="297" cy="483" rx="6" ry="3" transform="rotate(-20 297 483)"/>
+    <ellipse cx="218" cy="548" rx="6" ry="3" transform="rotate(20 218 548)"/>
+  </g>
+</svg>

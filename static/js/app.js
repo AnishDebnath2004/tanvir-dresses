@@ -1,0 +1,2174 @@
+(() => {
+  "use strict";
+
+  const state = {
+    user: null,
+    categories: [],
+    products: [],
+    totalProducts: 0,
+    cart: null,
+    wishlistIds: new Set(),
+    followedSellerIds: new Set(),
+    couponCode: "",
+    checkoutPayment: "COD",
+    selectedAddressId: null,
+    filters: {
+      q: "",
+      category: "all",
+      subcategory: "",
+      seller_id: "",
+      seller_name: "",
+      min_price: "",
+      max_price: "",
+      min_rating: "",
+      min_discount: "",
+      m_trusted: false,
+      cod: false,
+      sort: "relevance",
+    },
+    detail: {
+      data: null,
+      size: "",
+      color: "",
+      returnType: "all",
+      resellEnabled: false,
+      resellMargin: 80,
+    },
+    supplierTab: "catalog",
+    supplierDashboard: null,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Utilities & API Client
+  // ---------------------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function inr(num) {
+    return "₹" + Number(num || 0).toLocaleString("en-IN");
+  }
+
+  function toast(message, type = "success") {
+    const box = $("toastContainer");
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    box.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 3400);
+  }
+
+  async function api(url, options = {}) {
+    const opts = {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    };
+    if (opts.body && typeof opts.body !== "string") {
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation & Views
+  // ---------------------------------------------------------------------------
+  function showView(viewId) {
+    ["viewHome", "viewProduct", "viewWishlist", "viewOrders", "viewSupplier"].forEach((id) => {
+      $(id).classList.toggle("hidden", id !== viewId);
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function navigateTo(hash) {
+    if (window.location.hash !== hash) {
+      window.location.hash = hash;
+    } else {
+      handleRoute();
+    }
+  }
+
+  async function handleRoute() {
+    const raw = window.location.hash || "#home";
+    if (raw.startsWith("#product/")) {
+      const pid = raw.split("/")[1];
+      await openProductDetail(pid);
+      return;
+    }
+    if (raw.startsWith("#category/")) {
+      const slug = raw.split("/")[1] || "all";
+      state.filters.category = slug;
+      state.filters.subcategory = "";
+      state.filters.seller_id = "";
+      state.filters.seller_name = "";
+      showView("viewHome");
+      renderCategoryControls();
+      await loadProducts();
+      return;
+    }
+    if (raw === "#wishlist") {
+      await openWishlistView();
+      return;
+    }
+    if (raw === "#orders") {
+      await openOrdersView();
+      return;
+    }
+    if (raw === "#supplier") {
+      await openSupplierView();
+      return;
+    }
+    showView("viewHome");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bootstrap & Header State
+  // ---------------------------------------------------------------------------
+  async function bootstrap() {
+    try {
+      const [me, cats, cart] = await Promise.all([
+        api("/api/me"),
+        api("/api/categories"),
+        api("/api/cart"),
+      ]);
+      state.user = me.user;
+      state.wishlistIds = new Set(me.wishlist_ids || []);
+      state.followedSellerIds = new Set(me.followed_seller_ids || []);
+      state.categories = cats.categories || [];
+      state.cart = cart;
+
+      updateHeaderBadges();
+      renderCategoryControls();
+      await loadProducts();
+      await handleRoute();
+    } catch (err) {
+      $("resultCountLabel").textContent = "Failed to load catalog";
+      $("productGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><h3>Unable to load products</h3><p class="muted-text">${esc(err.message)}</p></div>`;
+      toast(err.message, "error");
+    }
+  }
+
+  function updateHeaderBadges() {
+    const cartCount = state.cart ? state.cart.item_count : 0;
+    $("cartBadge").textContent = String(cartCount);
+    $("drawerCartCount").textContent = `(${cartCount} ${cartCount === 1 ? "item" : "items"})`;
+
+    const wCount = state.wishlistIds.size;
+    const wBadge = $("wishlistBadge");
+    wBadge.textContent = String(wCount);
+    wBadge.classList.toggle("hidden", wCount === 0);
+
+    if (state.user) {
+      const first = state.user.name.split(" ")[0];
+      $("navProfileLabel").textContent = state.user.role === "supplier" ? `${first} (Seller)` : first;
+    } else {
+      $("navProfileLabel").textContent = "Sign In";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Categories & Filters
+  // ---------------------------------------------------------------------------
+  function renderCategoryControls() {
+    const bar = $("categoryBar");
+    const strip = $("categoryStrip");
+    const sideCats = $("filterCategoryList");
+    const countLabel = $("categoryCountLabel");
+    if (countLabel) {
+      countLabel.textContent = `${state.categories.length} curated collections`;
+    }
+
+    const tabsHtml = [
+      `<button type="button" class="cat-tab ${state.filters.category === "all" ? "active" : ""}" data-cat="all">All Products</button>`,
+      ...state.categories.map(
+        (c) => `<button type="button" class="cat-tab ${state.filters.category === c.slug ? "active" : ""}" data-cat="${esc(c.slug)}">${esc(c.name)}</button>`
+      ),
+    ];
+    bar.innerHTML = tabsHtml.join("");
+
+    strip.innerHTML = state.categories
+      .map(
+        (c) => `
+      <div class="cat-card ${state.filters.category === c.slug ? "active" : ""}" data-cat="${esc(c.slug)}">
+        <img src="${esc(c.image)}" alt="${esc(c.name)}" loading="lazy" />
+        <div class="cat-card-title">${esc(c.name)}</div>
+      </div>`
+      )
+      .join("");
+
+    sideCats.innerHTML = [
+      `<button type="button" class="chip-btn ${state.filters.category === "all" ? "active" : ""}" data-cat="all">All</button>`,
+      ...state.categories.map(
+        (c) => `<button type="button" class="chip-btn ${state.filters.category === c.slug ? "active" : ""}" data-cat="${esc(c.slug)}">${esc(c.name)}</button>`
+      ),
+    ].join("");
+
+    const activeCat = state.categories.find((c) => c.slug === state.filters.category);
+    const subGroup = $("filterSubcategoryGroup");
+    const subList = $("filterSubcategoryList");
+    if (activeCat && activeCat.subcategories.length) {
+      subGroup.classList.remove("hidden");
+      subList.innerHTML = [
+        `<button type="button" class="chip-btn ${!state.filters.subcategory ? "active" : ""}" data-subcat="">All</button>`,
+        ...activeCat.subcategories.map(
+          (s) => `<button type="button" class="chip-btn ${state.filters.subcategory === s ? "active" : ""}" data-subcat="${esc(s)}">${esc(s)}</button>`
+        ),
+      ].join("");
+    } else {
+      subGroup.classList.add("hidden");
+    }
+  }
+
+  function buildProductQueryString() {
+    const p = new URLSearchParams();
+    const f = state.filters;
+    if (f.q) p.set("q", f.q);
+    if (f.category && f.category !== "all") p.set("category", f.category);
+    if (f.subcategory) p.set("subcategory", f.subcategory);
+    if (f.seller_id) p.set("seller_id", f.seller_id);
+    if (f.min_price !== "") p.set("min_price", f.min_price);
+    if (f.max_price !== "") p.set("max_price", f.max_price);
+    if (f.min_rating) p.set("min_rating", f.min_rating);
+    if (f.min_discount) p.set("min_discount", f.min_discount);
+    if (f.m_trusted) p.set("m_trusted", "1");
+    if (f.cod) p.set("cod", "1");
+    if (f.sort) p.set("sort", f.sort);
+    return p.toString();
+  }
+
+  async function loadProducts() {
+    const qs = buildProductQueryString();
+    const data = await api(`/api/products?${qs}`);
+    state.products = data.products || [];
+    state.totalProducts = data.total || 0;
+    renderCatalog();
+  }
+
+  function renderCatalog() {
+    const grid = $("productGrid");
+    const empty = $("emptyCatalogState");
+    const countLabel = $("resultCountLabel");
+    countLabel.textContent = `Showing ${state.products.length} of ${state.totalProducts} products`;
+
+    renderActiveChips();
+
+    const sellerBanner = $("sellerFilterBanner");
+    if (state.filters.seller_id) {
+      sellerBanner.classList.remove("hidden");
+      sellerBanner.innerHTML = `
+        <div>
+          <strong>🏪 Shopping from Supplier Store: ${esc(state.filters.seller_name || "Supplier")}</strong>
+          <div class="muted-text">Verified direct-from-factory catalog with Free Delivery</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="clearSellerFilterBtn">View All Shops</button>
+      `;
+    } else {
+      sellerBanner.classList.add("hidden");
+    }
+
+    if (state.products.length === 0) {
+      grid.innerHTML = "";
+      empty.classList.remove("hidden");
+      return;
+    }
+    empty.classList.add("hidden");
+    grid.innerHTML = state.products.map(renderProductCard).join("");
+  }
+
+  function renderProductCard(p) {
+    const wish = state.wishlistIds.has(p.id);
+    const outOfStock = p.stock <= 0;
+    return `
+      <article class="product-card" data-product-id="${p.id}">
+        <div class="product-thumb-wrap" data-open-product="${p.id}">
+          <img src="${esc(p.images[0])}" alt="${esc(p.title)}" loading="lazy" />
+          ${p.m_trusted ? `<span class="trusted-badge">✔ TD-Trusted</span>` : ""}
+          <button type="button" class="wishlist-heart-btn ${wish ? "active" : ""}" data-toggle-wish="${p.id}" aria-label="Save to wishlist">
+            ${wish ? "♥" : "♡"}
+          </button>
+        </div>
+        <div class="product-card-body">
+          <div class="product-title" data-open-product="${p.id}">${esc(p.title)}</div>
+          <div class="price-row">
+            <span class="price-now">${inr(p.price)}</span>
+            ${p.mrp > p.price ? `<span class="price-mrp">${inr(p.mrp)}</span>` : ""}
+            ${p.discount_pct > 0 ? `<span class="price-off">${p.discount_pct}% off</span>` : ""}
+          </div>
+          <div class="card-meta-row">
+            <span class="delivery-pill">${p.free_delivery ? "Free Delivery" : "Standard Delivery"}</span>
+            <span class="rating-pill">${p.rating} ★ <small>(${p.rating_count})</small></span>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-sm btn-outline" data-open-product="${p.id}">View</button>
+            <button type="button" class="btn btn-sm btn-primary" data-quick-add="${p.id}" ${outOfStock ? "disabled" : ""}>
+              ${outOfStock ? "Sold Out" : "+ Add to Bag"}
+            </button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderActiveChips() {
+    const f = state.filters;
+    const chips = [];
+    if (f.q) chips.push({ key: "q", label: `Search: "${f.q}"` });
+    if (f.category !== "all") {
+      const cat = state.categories.find((c) => c.slug === f.category);
+      chips.push({ key: "category", label: cat ? cat.name : f.category });
+    }
+    if (f.subcategory) chips.push({ key: "subcategory", label: f.subcategory });
+    if (f.min_price !== "" || f.max_price !== "") {
+      chips.push({ key: "price", label: `Price: ₹${f.min_price || 0} – ${f.max_price ? "₹" + f.max_price : "Any"}` });
+    }
+    if (f.min_rating) chips.push({ key: "min_rating", label: `${f.min_rating}★ & above` });
+    if (f.min_discount) chips.push({ key: "min_discount", label: `${f.min_discount}%+ Off` });
+    if (f.m_trusted) chips.push({ key: "m_trusted", label: "TD-Trusted" });
+    if (f.cod) chips.push({ key: "cod", label: "COD Available" });
+
+    $("activeFilterCount").textContent = chips.length ? `${chips.length} active` : "No filters applied";
+    const bar = $("activeChipsBar");
+    if (!chips.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = chips
+      .map(
+        (c) => `<span class="active-chip">${esc(c.label)} <button type="button" data-clear-chip="${c.key}" aria-label="Remove filter">✕</button></span>`
+      )
+      .join("");
+  }
+
+  function resetAllFilters() {
+    state.filters = {
+      q: "",
+      category: "all",
+      subcategory: "",
+      seller_id: "",
+      seller_name: "",
+      min_price: "",
+      max_price: "",
+      min_rating: "",
+      min_discount: "",
+      m_trusted: false,
+      cod: false,
+      sort: "relevance",
+    };
+    $("searchInput").value = "";
+    $("clearSearchBtn").classList.add("hidden");
+    $("minPriceInput").value = "";
+    $("maxPriceInput").value = "";
+    $("mTrustedCheck").checked = false;
+    $("codCheck").checked = false;
+    $("sortSelect").value = "relevance";
+    document.querySelectorAll("#pricePresetList .chip-btn, #ratingFilterList .chip-btn, #discountFilterList .chip-btn").forEach((el) => {
+      el.classList.remove("active");
+    });
+    renderCategoryControls();
+    loadProducts();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Product Detail View
+  // ---------------------------------------------------------------------------
+  async function openProductDetail(productId) {
+    try {
+      const data = await api(`/api/products/${productId}`);
+      const p = data.product;
+      state.detail = {
+        data,
+        size: (p.sizes && p.sizes[0]) || "Free Size",
+        color: (p.colors && p.colors[0]) || "",
+        returnType: "all",
+        resellEnabled: false,
+        resellMargin: 80,
+      };
+      showView("viewProduct");
+      renderProductDetail();
+    } catch (err) {
+      toast(err.message, "error");
+      navigateTo("#home");
+    }
+  }
+
+  function renderProductDetail() {
+    const { data, size, color, returnType, resellEnabled, resellMargin } = state.detail;
+    const p = data.product;
+    const reviews = data.reviews || [];
+    const breakdown = data.rating_breakdown || {};
+    const related = data.related_products || [];
+    const wish = state.wishlistIds.has(p.id);
+    const activePrice = returnType === "defect_only" ? p.defect_price : p.price;
+    const totalReviews = Math.max(1, reviews.length);
+
+    $("productDetailContainer").innerHTML = `
+      <div class="breadcrumb">
+        <a href="#home">Home</a> <span>›</span>
+        <a href="#category/${esc(p.category_slug)}">${esc(p.category_slug.replace("-", " "))}</a> <span>›</span>
+        <span>${esc(p.subcategory)}</span> <span>›</span>
+        <code>${esc(p.code)}</code>
+      </div>
+
+      <div class="detail-grid">
+        <div class="detail-gallery-card">
+          <div class="detail-image-box">
+            <img src="${esc(p.images[0])}" alt="${esc(p.title)}" />
+          </div>
+          <div class="detail-cta-pair">
+            <button type="button" class="btn btn-outline btn-lg" id="detailAddCartBtn" ${p.stock <= 0 ? "disabled" : ""}>
+              🛍️ ${p.stock <= 0 ? "Out of Stock" : "Add to Bag"}
+            </button>
+            <button type="button" class="btn btn-primary btn-lg" id="detailBuyNowBtn" ${p.stock <= 0 ? "disabled" : ""}>
+              ⚡ Buy Now
+            </button>
+          </div>
+          <div style="margin-top:10px; display:flex; gap:10px;">
+            <button type="button" class="btn btn-secondary btn-sm" style="flex:1" id="detailWishBtn">
+              ${wish ? "♥ Saved in Wishlist" : "♡ Save to Wishlist"}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" style="flex:1" id="detailShareBtn">
+              🔗 Copy Share Link
+            </button>
+          </div>
+        </div>
+
+        <div class="detail-stack">
+          <div class="detail-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+              <span class="muted-text"><strong>${esc(p.brand || p.seller.shop_name)}</strong> · ${esc(p.code)}</span>
+              ${p.m_trusted ? `<span class="delivery-pill" style="background:var(--brand-soft);color:var(--brand-dark)">✔ TD-Trusted Quality</span>` : ""}
+            </div>
+            <h2 style="font-size:1.35rem; margin-bottom:10px;">${esc(p.title)}</h2>
+
+            <div class="price-row" style="margin-bottom:10px;">
+              <span class="price-now" style="font-size:1.8rem;" id="detailActivePrice">${inr(activePrice)}</span>
+              ${p.mrp > activePrice ? `<span class="price-mrp" style="font-size:1.05rem;">${inr(p.mrp)}</span>` : ""}
+              ${p.discount_pct > 0 ? `<span class="price-off" style="font-size:1rem;">${p.discount_pct}% off</span>` : ""}
+            </div>
+
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <span class="rating-pill">${p.rating} ★</span>
+              <span class="muted-text">${p.rating_count} Ratings · ${reviews.length} Reviews</span>
+              <span class="delivery-pill">${p.free_delivery ? "🚚 Free Delivery" : ""}</span>
+              <span class="delivery-pill">${p.stock > 5 ? `In Stock (${p.stock})` : p.stock > 0 ? `Only ${p.stock} left!` : "Out of Stock"}</span>
+            </div>
+
+            <!-- TANVIR DRESSES Dual Return Pricing -->
+            <div style="margin-top:16px;">
+              <div class="field-label">Select Return Option (TANVIR DRESSES Smart Savings)</div>
+              <div class="return-options-grid">
+                <div class="return-option-card ${returnType === "all" ? "active" : ""}" data-return-type="all">
+                  <div style="display:flex; justify-content:space-between; font-weight:700;">
+                    <span>All Returns (Easy 7-Day)</span>
+                    <span>${inr(p.price)}</span>
+                  </div>
+                  <div class="muted-text" style="font-size:0.8rem;">Return for size, fit, or any reason</div>
+                </div>
+                <div class="return-option-card ${returnType === "defect_only" ? "active" : ""}" data-return-type="defect_only">
+                  <div style="display:flex; justify-content:space-between; font-weight:700; color:var(--green);">
+                    <span>Wrong / Defect Only</span>
+                    <span>${inr(p.defect_price)}</span>
+                  </div>
+                  <div class="muted-text" style="font-size:0.8rem;">Save extra ${inr(p.wrong_defect_discount)} instantly!</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Size & Color Selectors -->
+          <div class="detail-card">
+            <div style="margin-bottom:14px;">
+              <div class="field-label">Select Size</div>
+              <div class="selector-row">
+                ${(p.sizes || ["Free Size"])
+                  .map(
+                    (s) => `<button type="button" class="option-pill ${size === s ? "active" : ""}" data-pick-size="${esc(s)}">${esc(s)}</button>`
+                  )
+                  .join("")}
+              </div>
+            </div>
+            ${
+              p.colors && p.colors.length
+                ? `<div>
+                    <div class="field-label">Color / Variant</div>
+                    <div class="selector-row">
+                      ${p.colors
+                        .map(
+                          (c) => `<button type="button" class="option-pill ${color === c ? "active" : ""}" data-pick-color="${esc(c)}">${esc(c)}</button>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <!-- Delivery Pincode Check -->
+          <div class="detail-card">
+            <div class="field-label">Check Delivery &amp; Cash on Delivery</div>
+            <div class="pincode-row">
+              <input type="text" id="pincodeInput" maxlength="6" placeholder="Enter 6-digit Pincode (e.g. 560038)" />
+              <button type="button" class="btn btn-secondary" id="checkPincodeBtn">Check</button>
+            </div>
+            <div id="pincodeResult" class="muted-text" style="margin-top:8px;">Free Delivery · Dispatches within ${p.dispatch_days} days</div>
+          </div>
+
+          <!-- Resell & Earn Margin Card -->
+          <div class="detail-card resell-box">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+              <div>
+                <h4>💸 Resell &amp; Earn Profit (Zero Investment)</h4>
+                <p class="muted-text" style="margin:2px 0 0;">Share on WhatsApp/Instagram with your margin — TANVIR DRESSES delivers straight to your customer!</p>
+              </div>
+              <label class="toggle-check" style="margin:0; font-weight:700;">
+                <input type="checkbox" id="resellToggle" ${resellEnabled ? "checked" : ""} />
+                <span>Resell</span>
+              </label>
+            </div>
+            <div id="resellPanel" class="${resellEnabled ? "" : "hidden"}" style="margin-top:12px;">
+              <div class="resell-margin-presets">
+                <span class="field-label" style="margin:0;">Your Margin:</span>
+                ${[50, 100, 150, 250]
+                  .map(
+                    (m) => `<button type="button" class="chip-btn ${resellMargin === m ? "active" : ""}" data-resell-preset="${m}">+${inr(m)}</button>`
+                  )
+                  .join("")}
+                <input type="number" id="resellCustomInput" min="0" max="10000" value="${resellMargin}" style="width:92px; padding:5px 8px; border:1px solid var(--border); border-radius:8px;" />
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:#fff; padding:12px; border-radius:10px; border:1px solid var(--border);">
+                <div>
+                  <div class="muted-text">Customer Final Price</div>
+                  <strong style="font-size:1.25rem; color:var(--brand-dark);" id="resellCustomerPrice">${inr(activePrice + resellMargin)}</strong>
+                  <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;" id="resellProfitPill">Your Profit: ${inr(resellMargin)}</span>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" id="copyResellPitchBtn">📋 Copy WhatsApp Pitch</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Supplier / Sold By -->
+          <div class="detail-card">
+            <div class="seller-card-row">
+              <div>
+                <div class="muted-text" style="font-size:0.8rem;">SOLD BY SUPPLIER</div>
+                <h4 style="font-size:1.05rem;">🏪 ${esc(p.seller.shop_name || "Verified Supplier")}</h4>
+                <div class="muted-text">${esc(p.seller.shop_city)} · <strong style="color:var(--green)">${p.seller.shop_rating} ★</strong> · <span id="detailSellerFollowers">${p.seller.shop_followers}</span> Followers</div>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button type="button" class="btn btn-sm ${p.seller.is_following ? "btn-primary" : "btn-outline"}" id="followSellerBtn" data-seller-id="${p.seller.id}">
+                  ${p.seller.is_following ? "✔ Following" : "+ Follow"}
+                </button>
+                <button type="button" class="btn btn-sm btn-secondary" id="viewSellerShopBtn" data-seller-id="${p.seller.id}" data-seller-name="${esc(p.seller.shop_name)}">
+                  View Shop
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Product Details -->
+          <div class="detail-card">
+            <h4>Product Details</h4>
+            <p style="margin:8px 0 12px;">${esc(p.description)}</p>
+            <table class="spec-table">
+              <tr><td>Product Code</td><td><code>${esc(p.code)}</code></td></tr>
+              <tr><td>Material / Fabric</td><td>${esc(p.fabric || "Standard")}</td></tr>
+              <tr><td>Dispatch Time</td><td>Within ${p.dispatch_days} business days</td></tr>
+              <tr><td>Country of Origin</td><td>${esc(p.country_of_origin)}</td></tr>
+              <tr><td>Cash on Delivery</td><td>${p.cod_available ? "Available" : "Prepaid Only"}</td></tr>
+            </table>
+          </div>
+
+          <!-- Ratings & Reviews -->
+          <div class="detail-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+              <h4>Product Ratings &amp; Reviews</h4>
+              <button type="button" class="btn btn-sm btn-outline" id="toggleReviewFormBtn">✍ Write a Review</button>
+            </div>
+
+            <form id="reviewForm" class="hidden form-grid" style="margin-top:14px; padding:14px; background:#fafafc; border-radius:10px; border:1px solid var(--border);">
+              <div class="form-grid-2">
+                <div>
+                  <label class="field-label">Your Name</label>
+                  <input type="text" class="field-input" id="revName" value="${esc(state.user ? state.user.name : "")}" required />
+                </div>
+                <div>
+                  <label class="field-label">Star Rating</label>
+                  <select class="field-input" id="revRating">
+                    <option value="5">5 ★ — Loved it</option>
+                    <option value="4">4 ★ — Very Good</option>
+                    <option value="3">3 ★ — Average</option>
+                    <option value="2">2 ★ — Below Average</option>
+                    <option value="1">1 ★ — Poor</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label class="field-label">Review Title</label>
+                <input type="text" class="field-input" id="revTitle" placeholder="Short summary (optional)" />
+              </div>
+              <div>
+                <label class="field-label">Your Experience</label>
+                <textarea class="field-input" id="revComment" rows="3" placeholder="Tell others about quality, fit, and delivery..." required></textarea>
+              </div>
+              <div>
+                <button type="submit" class="btn btn-primary btn-sm">Submit Review</button>
+              </div>
+            </form>
+
+            <div class="rating-summary">
+              <div class="rating-big">
+                <strong>${p.rating} ★</strong>
+                <div class="muted-text">${p.rating_count} Ratings</div>
+                <div class="muted-text">${reviews.length} Reviews</div>
+              </div>
+              <div>
+                ${[5, 4, 3, 2, 1]
+                  .map((star) => {
+                    const cnt = breakdown[String(star)] || 0;
+                    const pct = reviews.length ? Math.round((cnt / totalReviews) * 100) : 0;
+                    return `
+                      <div class="bar-row">
+                        <span>${star} ★</span>
+                        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+                        <span class="muted-text">${cnt}</span>
+                      </div>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+
+            <div>
+              ${
+                reviews.length
+                  ? reviews
+                      .map(
+                        (rv) => `
+                  <div class="review-item">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+                      <span class="rating-pill">${rv.rating} ★</span>
+                      <strong>${esc(rv.title || rv.reviewer_name)}</strong>
+                      ${rv.verified_purchase ? `<span class="delivery-pill" style="background:var(--green-soft); color:var(--green)">✔ Verified Buyer</span>` : ""}
+                    </div>
+                    <p style="margin:6px 0;">${esc(rv.comment)}</p>
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                      <span class="muted-text">By ${esc(rv.reviewer_name)}</span>
+                      <button type="button" class="btn btn-sm btn-secondary" data-helpful-review="${rv.id}">👍 Helpful (${rv.helpful_count})</button>
+                    </div>
+                  </div>`
+                      )
+                      .join("")
+                  : `<p class="muted-text">No written reviews yet. Be the first to review this item!</p>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+
+      ${
+        related.length
+          ? `<div style="margin-top:34px;">
+              <div class="section-head"><h3>Similar Products You May Like</h3></div>
+              <div class="product-grid">${related.map(renderProductCard).join("")}</div>
+            </div>`
+          : ""
+      }
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cart Drawer & Coupons
+  // ---------------------------------------------------------------------------
+  function openCartDrawer() {
+    $("cartDrawerBackdrop").classList.remove("hidden");
+    $("cartDrawer").classList.remove("hidden");
+    renderCartDrawer();
+  }
+
+  function closeCartDrawer() {
+    $("cartDrawerBackdrop").classList.add("hidden");
+    $("cartDrawer").classList.add("hidden");
+  }
+
+  async function refreshCart(paymentMethod = state.checkoutPayment) {
+    const qs = new URLSearchParams();
+    if (state.couponCode) qs.set("coupon", state.couponCode);
+    if (paymentMethod) qs.set("payment_method", paymentMethod);
+    state.cart = await api(`/api/cart?${qs.toString()}`);
+    updateHeaderBadges();
+    renderCartDrawer();
+  }
+
+  function renderCartDrawer() {
+    const c = state.cart;
+    const body = $("cartDrawerBody");
+    const foot = $("cartDrawerFooter");
+    if (!c || !c.items.length) {
+      body.innerHTML = `
+        <div class="empty-state" style="margin:auto 0;">
+          <div class="empty-emoji">🛍️</div>
+          <h3>Your Bag is Empty</h3>
+          <p class="muted-text">Add products from the catalog to enjoy lowest prices and free delivery.</p>
+          <button type="button" class="btn btn-primary" id="emptyCartShopBtn">Start Shopping</button>
+        </div>
+      `;
+      foot.innerHTML = "";
+      return;
+    }
+
+    body.innerHTML = `
+      ${c.items
+        .map(
+          (it) => `
+        <div class="cart-item-card">
+          <img src="${esc(it.image)}" alt="${esc(it.title)}" />
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; gap:8px;">
+              <strong style="font-size:0.9rem; line-height:1.3;">${esc(it.title)}</strong>
+              <button type="button" class="btn-link" style="color:var(--red); font-size:0.82rem;" data-remove-cart="${it.id}">Remove</button>
+            </div>
+            <div class="muted-text" style="font-size:0.8rem;">
+              Size: <strong>${esc(it.size)}</strong>${it.color ? ` · ${esc(it.color)}` : ""} · ${esc(it.shop_name)}
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong>${inr(it.unit_effective_price)}</strong>
+              ${it.unit_mrp > it.unit_effective_price ? `<span class="price-mrp">${inr(it.unit_mrp)}</span>` : ""}
+              ${
+                it.resell_margin > 0
+                  ? `<span class="delivery-pill" style="background:var(--brand-soft); color:var(--brand-dark);">Resell +${inr(it.resell_margin)}/unit</span>`
+                  : ""
+              }
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:2px;">
+              <div class="qty-stepper">
+                <button type="button" data-cart-qty="${it.id}" data-delta="-1">−</button>
+                <span>${it.quantity}</span>
+                <button type="button" data-cart-qty="${it.id}" data-delta="1">+</button>
+              </div>
+              <button type="button" class="chip-btn ${it.return_type === "defect_only" ? "active" : ""}" data-toggle-cart-return="${it.id}" data-next-return="${it.return_type === "defect_only" ? "all" : "defect_only"}">
+                ${it.return_type === "defect_only" ? `✔ Defect-Only (-${inr(it.wrong_defect_discount)})` : `Save ${inr(it.wrong_defect_discount)} w/ Defect Return`}
+              </button>
+            </div>
+          </div>
+        </div>
+      `
+        )
+        .join("")}
+
+      <!-- Coupons -->
+      <div class="detail-card" style="padding:12px;">
+        <div class="field-label">Apply Promo Coupon</div>
+        <div style="display:flex; gap:8px;">
+          <input type="text" id="couponInput" class="field-input" value="${esc(state.couponCode)}" placeholder="Enter TANVIR10, FIRST50, SAVE100" />
+          <button type="button" class="btn btn-secondary btn-sm" id="applyCouponBtn">Apply</button>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
+          ${(c.available_coupons || [])
+            .map(
+              (cp) => `<button type="button" class="chip-btn ${c.coupon_code === cp.code ? "active" : ""}" data-pick-coupon="${cp.code}">${cp.code} (${cp.label})</button>`
+            )
+            .join("")}
+        </div>
+        ${c.coupon_code ? `<div class="muted-text" style="color:var(--green); margin-top:6px;">✔ Applied ${esc(c.coupon_code)}: saved ${inr(c.coupon_discount)}</div>` : ""}
+      </div>
+    `;
+
+    foot.innerHTML = `
+      <div class="savings-banner">🎉 Yay! You save ${inr(c.total_savings)} on this order</div>
+      <div class="price-breakdown">
+        <div class="price-breakdown-row"><span>Total Product MRP</span><span>${inr(c.subtotal)}</span></div>
+        <div class="price-breakdown-row" style="color:var(--green)"><span>Catalog Discount</span><span>−${inr(c.product_discount)}</span></div>
+        ${c.return_type_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Wrong/Defect Return Savings</span><span>−${inr(c.return_type_discount)}</span></div>` : ""}
+        ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
+        <div class="price-breakdown-row"><span>Delivery Fee</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
+        <div class="price-breakdown-row" style="font-size:1.05rem; font-weight:800; padding-top:6px; border-top:1px solid var(--border);">
+          <span>Order Total</span><span>${inr(c.total_payable)}</span>
+        </div>
+        ${
+          c.resell_margin_total > 0
+            ? `<div class="price-breakdown-row" style="color:var(--brand-dark); font-weight:700;">
+                <span>Your Resell Profit (Collect ${inr(c.customer_collect_total)})</span><span>+${inr(c.resell_margin_total)}</span>
+              </div>`
+            : ""
+        }
+      </div>
+      <button type="button" class="btn btn-primary btn-lg" style="width:100%;" id="openCheckoutBtn">Continue to Checkout →</button>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Modal System (Auth, Checkout, Product Editor)
+  // ---------------------------------------------------------------------------
+  function openModal(title, html) {
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = html;
+    $("modalBackdrop").classList.remove("hidden");
+  }
+
+  function closeModal() {
+    $("modalBackdrop").classList.add("hidden");
+    $("modalBody").innerHTML = "";
+  }
+
+  function openAuthModal(defaultTab = "login") {
+    const user = state.user;
+    if (user) {
+      openModal(
+        "My Account",
+        `
+        <div class="detail-card" style="margin-bottom:14px;">
+          <h4>${esc(user.name)}</h4>
+          <p class="muted-text">${esc(user.email)} · ${esc(user.phone || "No phone added")}</p>
+          <span class="status-pill">${user.role === "supplier" ? `Supplier · ${esc(user.shop_name)}` : "Buyer Account"}</span>
+        </div>
+        <div style="display:grid; gap:10px;">
+          <button type="button" class="btn btn-secondary" id="accountOrdersBtn">📦 View My Orders</button>
+          <button type="button" class="btn btn-secondary" id="accountWishlistBtn">♡ View Wishlist</button>
+          ${
+            user.role === "supplier"
+              ? `<button type="button" class="btn btn-primary" id="accountSupplierBtn">🏪 Open Supplier Hub</button>`
+              : `<button type="button" class="btn btn-outline" id="accountBecomeSupplierBtn">🏪 Become a Supplier (0% Commission)</button>`
+          }
+          <button type="button" class="btn btn-danger-outline" id="logoutBtn">Sign Out</button>
+        </div>
+      `
+      );
+      return;
+    }
+
+    openModal(
+      "Welcome to TANVIR DRESSES",
+      `
+      <div class="tabs-row">
+        <button type="button" class="chip-btn ${defaultTab === "login" ? "active" : ""}" data-auth-tab="login">Sign In</button>
+        <button type="button" class="chip-btn ${defaultTab === "register" ? "active" : ""}" data-auth-tab="register">Create Account</button>
+      </div>
+
+      <div style="background:var(--brand-soft); padding:12px; border-radius:10px; margin-bottom:16px;">
+        <div class="field-label" style="margin-bottom:8px;">⚡ One-Click Demo Sign In (Password: <code>Demo@123</code>)</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-primary" data-demo-login="buyer@tanvirdresses.demo">Demo Buyer (Ananya)</button>
+          <button type="button" class="btn btn-sm btn-outline" data-demo-login="supplier@tanvirdresses.demo">Demo Supplier (Radha Silk Looms)</button>
+        </div>
+      </div>
+
+      <form id="loginForm" class="form-grid ${defaultTab === "login" ? "" : "hidden"}">
+        <div>
+          <label class="field-label">Email or 10-Digit Phone</label>
+          <input type="text" class="field-input" id="loginIdentifier" placeholder="buyer@tanvirdresses.demo" required />
+        </div>
+        <div>
+          <label class="field-label">Password</label>
+          <input type="password" class="field-input" id="loginPassword" placeholder="Minimum 6 characters" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg">Sign In</button>
+      </form>
+
+      <form id="registerForm" class="form-grid ${defaultTab === "register" ? "" : "hidden"}">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Full Name</label>
+            <input type="text" class="field-input" id="regName" required />
+          </div>
+          <div>
+            <label class="field-label">Phone (Optional)</label>
+            <input type="tel" class="field-input" id="regPhone" maxlength="10" placeholder="9876543210" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Email</label>
+            <input type="email" class="field-input" id="regEmail" required />
+          </div>
+          <div>
+            <label class="field-label">Password</label>
+            <input type="password" class="field-input" id="regPassword" minlength="6" required />
+          </div>
+        </div>
+        <div>
+          <label class="field-label">Account Type</label>
+          <select class="field-input" id="regRole">
+            <option value="buyer">Shopper / Reseller</option>
+            <option value="supplier">Supplier / Seller (0% Commission)</option>
+          </select>
+        </div>
+        <div id="regSupplierFields" class="form-grid-2 hidden">
+          <div>
+            <label class="field-label">Shop Name</label>
+            <input type="text" class="field-input" id="regShopName" placeholder="e.g. Vastra Creations" />
+          </div>
+          <div>
+            <label class="field-label">City &amp; State</label>
+            <input type="text" class="field-input" id="regShopCity" value="Surat, Gujarat" />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg">Create Account</button>
+      </form>
+    `
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Checkout Flow
+  // ---------------------------------------------------------------------------
+  async function openCheckoutModal() {
+    closeCartDrawer();
+    const [{ addresses }, cartData] = await Promise.all([
+      api("/api/addresses"),
+      api(`/api/cart?coupon=${encodeURIComponent(state.couponCode)}&payment_method=${encodeURIComponent(state.checkoutPayment)}`),
+    ]);
+    state.cart = cartData;
+    if (!cartData.items.length) {
+      toast("Your bag is empty.", "error");
+      return;
+    }
+
+    if (!state.selectedAddressId && addresses.length) {
+      state.selectedAddressId = addresses[0].id;
+    }
+
+    const renderBody = (addrs, showNewAddrForm = !addrs.length) => {
+      const c = state.cart;
+      return `
+        <div style="display:flex; flex-direction:column; gap:16px;">
+          <div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <h4>1. Delivery Address</h4>
+              ${addrs.length ? `<button type="button" class="btn-link" id="toggleNewAddrBtn">${showNewAddrForm ? "Use Saved Address" : "+ Add New Address"}</button>` : ""}
+            </div>
+
+            <div id="savedAddrList" class="${showNewAddrForm ? "hidden" : ""}" style="display:grid; gap:8px;">
+              ${addrs
+                .map(
+                  (a) => `
+                <label class="return-option-card ${Number(state.selectedAddressId) === a.id ? "active" : ""}" style="display:block;">
+                  <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span><input type="radio" name="selectedAddress" value="${a.id}" ${Number(state.selectedAddressId) === a.id ? "checked" : ""} /> <strong>${esc(a.full_name)}</strong> (${esc(a.address_type)})</span>
+                    <span class="muted-text">${esc(a.phone)}</span>
+                  </div>
+                  <div class="muted-text" style="margin-top:4px;">${esc(a.house)}, ${esc(a.street)}${a.landmark ? `, ${esc(a.landmark)}` : ""}, ${esc(a.city)}, ${esc(a.state)} - <strong>${esc(a.pincode)}</strong></div>
+                </label>`
+                )
+                .join("")}
+            </div>
+
+            <form id="newAddrForm" class="form-grid ${showNewAddrForm ? "" : "hidden"}" style="background:#fafafc; padding:14px; border-radius:10px; border:1px solid var(--border);">
+              <div class="form-grid-2">
+                <div><label class="field-label">Full Name</label><input class="field-input" id="addrName" value="${esc(state.user ? state.user.name : "")}" required /></div>
+                <div><label class="field-label">10-Digit Phone</label><input class="field-input" id="addrPhone" maxlength="10" value="${esc(state.user ? state.user.phone || "" : "")}" required /></div>
+              </div>
+              <div class="form-grid-2">
+                <div><label class="field-label">House / Flat No.</label><input class="field-input" id="addrHouse" required /></div>
+                <div><label class="field-label">Road / Area / Colony</label><input class="field-input" id="addrStreet" required /></div>
+              </div>
+              <div class="form-grid-2">
+                <div><label class="field-label">6-Digit Pincode</label><input class="field-input" id="addrPincode" maxlength="6" required /></div>
+                <div><label class="field-label">City</label><input class="field-input" id="addrCity" required /></div>
+              </div>
+              <div class="form-grid-2">
+                <div><label class="field-label">State</label><input class="field-input" id="addrState" required /></div>
+                <div><label class="field-label">Address Type</label><select class="field-input" id="addrType"><option>Home</option><option>Work</option><option>Other</option></select></div>
+              </div>
+              <button type="submit" class="btn btn-secondary btn-sm">Save Address</button>
+            </form>
+          </div>
+
+          <div>
+            <h4 style="margin-bottom:8px;">2. Payment Method</h4>
+            <div style="display:grid; gap:8px;">
+              <label class="return-option-card ${state.checkoutPayment === "UPI" ? "active" : ""}">
+                <input type="radio" name="payMethod" value="UPI" ${state.checkoutPayment === "UPI" ? "checked" : ""} />
+                <strong>UPI (GPay / PhonePe / Paytm)</strong>
+                <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;">Extra Instant Discount!</span>
+              </label>
+              <label class="return-option-card ${state.checkoutPayment === "COD" ? "active" : ""}">
+                <input type="radio" name="payMethod" value="COD" ${state.checkoutPayment === "COD" ? "checked" : ""} />
+                <strong>Cash on Delivery (COD)</strong> — Pay when order arrives
+              </label>
+              <label class="return-option-card ${state.checkoutPayment === "CARD" ? "active" : ""}">
+                <input type="radio" name="payMethod" value="CARD" ${state.checkoutPayment === "CARD" ? "checked" : ""} />
+                <strong>Credit / Debit Card</strong>
+              </label>
+            </div>
+          </div>
+
+          <div class="detail-card" style="padding:14px; background:#fafafc;">
+            <div class="price-breakdown" style="margin-bottom:0;">
+              <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(c.selling_total - c.return_type_discount)}</span></div>
+              ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
+              ${c.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Instant Discount</span><span>−${inr(c.upi_discount)}</span></div>` : ""}
+              <div class="price-breakdown-row"><span>Delivery</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
+              <div class="price-breakdown-row" style="font-weight:800; font-size:1.1rem; border-top:1px solid var(--border); padding-top:6px;">
+                <span>Total Payable</span><span id="checkoutPayableAmount">${inr(c.total_payable)}</span>
+              </div>
+            </div>
+          </div>
+
+          <button type="button" class="btn btn-primary btn-lg" id="placeOrderBtn">Place Order · ${inr(c.total_payable)}</button>
+        </div>
+      `;
+    };
+
+    openModal("Checkout & Payment", renderBody(addresses));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wishlist & Orders Views
+  // ---------------------------------------------------------------------------
+  async function openWishlistView() {
+    showView("viewWishlist");
+    const data = await api("/api/wishlist");
+    const grid = $("wishlistGrid");
+    const items = data.items || [];
+    if (!items.length) {
+      grid.innerHTML = `
+        <div class="empty-state" style="grid-column:1 / -1;">
+          <div class="empty-emoji">♡</div>
+          <h3>Your Wishlist is Empty</h3>
+          <p class="muted-text">Tap the heart icon on any product to save it here.</p>
+          <button type="button" class="btn btn-primary" data-nav="home">Browse Products</button>
+        </div>
+      `;
+      return;
+    }
+    grid.innerHTML = items.map(renderProductCard).join("");
+  }
+
+  async function openOrdersView() {
+    showView("viewOrders");
+    const data = await api("/api/orders");
+    const list = $("ordersList");
+    const orders = data.orders || [];
+    if (!orders.length) {
+      list.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-emoji">📦</div>
+          <h3>No Orders Yet</h3>
+          <p class="muted-text">Once you place an order, you can track dispatch and delivery status here.</p>
+          <button type="button" class="btn btn-primary" data-nav="home">Shop Now</button>
+        </div>
+      `;
+      return;
+    }
+
+    const stepsOrder = ["Placed", "Packed", "Shipped", "Delivered"];
+    list.innerHTML = orders
+      .map((o) => {
+        const doneSteps = new Set((o.tracking_steps || []).map((t) => t.step));
+        const canCancel = o.status === "Placed" || o.status === "Packed";
+        return `
+        <article class="order-card">
+          <div class="order-card-head">
+            <div>
+              <strong>Order #${esc(o.order_number)}</strong>
+              <span class="muted-text"> · ${esc(o.created_at.slice(0, 10))} · ${esc(o.payment_method)} (${esc(o.payment_status)})</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              ${o.is_resell ? `<span class="delivery-pill" style="background:var(--brand-soft); color:var(--brand-dark);">Resell Profit: +${inr(o.resell_margin_total)}</span>` : ""}
+              <span class="status-pill ${esc(o.status)}">${esc(o.status)}</span>
+            </div>
+          </div>
+
+          ${
+            o.status !== "Cancelled"
+              ? `<div class="stepper">
+                  ${stepsOrder
+                    .map((st) => `<div class="step-node ${doneSteps.has(st) ? "done" : ""}">${doneSteps.has(st) ? "✔ " : ""}${st}</div>`)
+                    .join("")}
+                </div>`
+              : `<div class="muted-text" style="color:var(--red); margin:10px 0;">Order cancelled — product stock restored.</div>`
+          }
+
+          <div style="display:grid; gap:10px;">
+            ${o.items
+              .map(
+                (it) => `
+              <div style="display:flex; gap:12px; align-items:center;">
+                <img src="${esc(it.product_image)}" alt="${esc(it.product_title)}" style="width:56px; height:68px; object-fit:cover; border-radius:8px;" />
+                <div style="flex:1;">
+                  <div style="font-weight:600;">${esc(it.product_title)}</div>
+                  <div class="muted-text">Size: ${esc(it.size)} · Qty: ${it.quantity} · Item Status: <strong>${esc(it.item_status)}</strong></div>
+                </div>
+                <strong>${inr(it.line_total)}</strong>
+              </div>`
+              )
+              .join("")}
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:14px; padding-top:12px; border-top:1px solid #f0f1f6;">
+            <div class="muted-text">Deliver to: <strong>${esc(o.customer_name)}</strong> (${esc(o.shipping_address.city || "")} ${esc(o.shipping_address.pincode || "")}) · Est: ${esc(o.estimated_delivery)}</div>
+            <div style="display:flex; align-items:center; gap:12px;">
+              <strong>Total Paid: ${inr(o.total_payable)}</strong>
+              ${canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" data-cancel-order="${o.id}">Cancel Order</button>` : ""}
+            </div>
+          </div>
+        </article>`;
+      })
+      .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Supplier Hub View
+  // ---------------------------------------------------------------------------
+  async function openSupplierView() {
+    showView("viewSupplier");
+    const box = $("supplierContainer");
+
+    if (!state.user || state.user.role !== "supplier") {
+      box.innerHTML = `
+        <div class="detail-card" style="max-width:680px; margin:20px auto; text-align:center; padding:32px;">
+          <div style="font-size:2.4rem; margin-bottom:8px;">🏪</div>
+          <h2>TANVIR DRESSES Supplier Hub — Sell at 0% Commission</h2>
+          <p class="muted-text" style="margin:10px 0 20px;">Manage products, upload catalog photos, track revenue, and fulfill buyer orders in real time.</p>
+          ${
+            !state.user
+              ? `<div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap;">
+                  <button type="button" class="btn btn-primary btn-lg" data-demo-login="supplier@tanvirdresses.demo">1-Click Demo Supplier Login</button>
+                  <button type="button" class="btn btn-outline btn-lg" id="openSupplierAuthBtn">Sign In / Register as Supplier</button>
+                </div>`
+              : `<form id="activateSupplierForm" class="form-grid" style="max-width:400px; margin:0 auto; text-align:left;">
+                  <div><label class="field-label">Your Shop Name</label><input class="field-input" id="actShopName" placeholder="e.g. Kashi Silk House" required /></div>
+                  <div><label class="field-label">City &amp; State</label><input class="field-input" id="actShopCity" value="Surat, Gujarat" required /></div>
+                  <button type="submit" class="btn btn-primary btn-lg">Activate Supplier Hub</button>
+                </form>`
+          }
+        </div>
+      `;
+      return;
+    }
+
+    const dash = await api("/api/supplier/dashboard");
+    state.supplierDashboard = dash;
+    renderSupplierDashboard();
+  }
+
+  function renderSupplierDashboard() {
+    const dash = state.supplierDashboard;
+    const s = dash.stats;
+    const tab = state.supplierTab;
+
+    $("supplierContainer").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h2>🏪 ${esc(state.user.shop_name || state.user.name)} — Supplier Hub</h2>
+          <p class="muted-text">${esc(state.user.shop_city)} · 0% Commission · Direct Fulfillment</p>
+        </div>
+        <div style="display:flex; gap:10px;">
+          <button type="button" class="btn btn-primary" id="openAddProductBtn">+ Add New Product</button>
+          <button type="button" class="btn btn-secondary" data-nav="home">View Storefront</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card"><span class="muted-text">Total Revenue</span><strong>${inr(s.total_revenue)}</strong></div>
+        <div class="kpi-card"><span class="muted-text">Active Listings</span><strong>${s.active_listings}</strong></div>
+        <div class="kpi-card"><span class="muted-text">Pending Fulfillment</span><strong>${s.pending_orders}</strong></div>
+        <div class="kpi-card"><span class="muted-text">Shop Rating &amp; Followers</span><strong>${s.shop_rating} ★ · ${s.shop_followers}</strong></div>
+      </div>
+
+      <div class="tabs-row">
+        <button type="button" class="chip-btn ${tab === "catalog" ? "active" : ""}" data-sup-tab="catalog">Catalog (${dash.products.length})</button>
+        <button type="button" class="chip-btn ${tab === "orders" ? "active" : ""}" data-sup-tab="orders">Incoming Orders (${dash.orders.length})</button>
+      </div>
+
+      ${
+        tab === "catalog"
+          ? `<div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock</th><th>Status</th><th>Actions</th></tr>
+                </thead>
+                <tbody>
+                  ${dash.products
+                    .map(
+                      (p) => `
+                    <tr>
+                      <td>
+                        <div style="display:flex; align-items:center; gap:10px;">
+                          <img src="${esc(p.images[0])}" alt="" style="width:44px; height:52px; object-fit:cover; border-radius:6px;" />
+                          <div><strong>${esc(p.title)}</strong><div class="muted-text">${esc(p.code)}</div></div>
+                        </div>
+                      </td>
+                      <td>${esc(p.category_slug)}</td>
+                      <td><strong>${inr(p.price)}</strong> <span class="price-mrp">${inr(p.mrp)}</span></td>
+                      <td>${p.stock}</td>
+                      <td><span class="status-pill ${p.is_active ? "Delivered" : "Cancelled"}">${p.is_active ? "Active" : "Paused"}</span></td>
+                      <td>
+                        <div style="display:flex; gap:6px;">
+                          <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
+                          <button type="button" class="btn btn-sm btn-danger-outline" data-del-sup-prod="${p.id}">Delete</button>
+                        </div>
+                      </td>
+                    </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Order #</th><th>Product</th><th>Customer</th><th>Qty &amp; Amount</th><th>Status</th><th>Fulfillment Action</th></tr>
+                </thead>
+                <tbody>
+                  ${
+                    dash.orders.length
+                      ? dash.orders
+                          .map((o) => {
+                            const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
+                            const nextStatus = nextMap[o.item_status];
+                            return `
+                            <tr>
+                              <td><strong>${esc(o.order_number)}</strong><div class="muted-text">${esc(o.payment_method)}</div></td>
+                              <td>${esc(o.product_title)}<div class="muted-text">Size: ${esc(o.size)}</div></td>
+                              <td>${esc(o.customer_name)}<div class="muted-text">${esc(o.shipping_city)}</div></td>
+                              <td>${o.quantity} × <strong>${inr(o.line_total)}</strong></td>
+                              <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
+                              <td>
+                                ${
+                                  nextStatus
+                                    ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
+                                    : `<span class="muted-text">—</span>`
+                                }
+                              </td>
+                            </tr>`;
+                          })
+                          .join("")
+                      : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No customer orders received yet.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>`
+      }
+    `;
+  }
+
+  function openAddProductModal() {
+    openModal(
+      "Add New Catalog Product",
+      `
+      <form id="addProductForm" class="form-grid">
+        <div>
+          <label class="field-label">Product Title</label>
+          <input class="field-input" id="npTitle" placeholder="e.g. Banarasi Organza Embroidered Saree" required />
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Category</label>
+            <select class="field-input" id="npCategory">
+              ${state.categories.map((c) => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <label class="field-label">Subcategory</label>
+            <input class="field-input" id="npSubcategory" value="Sarees" required />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Selling Price (₹)</label><input type="number" class="field-input" id="npPrice" min="49" value="499" required /></div>
+          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="npMrp" min="49" value="1299" required /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Stock Quantity</label><input type="number" class="field-input" id="npStock" min="1" value="35" required /></div>
+          <div><label class="field-label">Defect-Return Discount (₹)</label><input type="number" class="field-input" id="npDefectDisc" min="0" value="25" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Sizes (comma separated)</label><input class="field-input" id="npSizes" value="S, M, L, XL" /></div>
+          <div><label class="field-label">Colors (comma separated)</label><input class="field-input" id="npColors" value="Magenta, Royal Blue" /></div>
+        </div>
+        <div>
+          <label class="field-label">Fabric / Material</label>
+          <input class="field-input" id="npFabric" value="Pure Cotton Blend" />
+        </div>
+        <div>
+          <label class="field-label">Product Image (Upload Photo or Use Preset Path)</label>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="file" id="npImageFile" accept=".png,.jpg,.jpeg,.webp,.svg" />
+            <input type="text" class="field-input" id="npImageUrl" value="/static/images/saree-banarasi.jpg" />
+          </div>
+        </div>
+        <div>
+          <label class="field-label">Description</label>
+          <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with free delivery and easy returns.</textarea>
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg">Publish Product</button>
+      </form>
+    `
+    );
+  }
+
+  function openEditProductModal(prod) {
+    openModal(
+      `Edit ${prod.code}`,
+      `
+      <form id="editProductForm" data-prod-id="${prod.id}" class="form-grid">
+        <div><label class="field-label">Title</label><input class="field-input" id="epTitle" value="${esc(prod.title)}" required /></div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Price (₹)</label><input type="number" class="field-input" id="epPrice" value="${prod.price}" min="49" required /></div>
+          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="epMrp" value="${prod.mrp}" min="49" required /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Stock</label><input type="number" class="field-input" id="epStock" value="${prod.stock}" min="0" required /></div>
+          <div>
+            <label class="field-label">Listing Status</label>
+            <select class="field-input" id="epActive">
+              <option value="1" ${prod.is_active ? "selected" : ""}>Active</option>
+              <option value="0" ${!prod.is_active ? "selected" : ""}>Paused</option>
+            </select>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Save Changes</button>
+      </form>
+    `
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global Event Wiring
+  // ---------------------------------------------------------------------------
+  let searchTimer = null;
+
+  function wireEvents() {
+    window.addEventListener("hashchange", handleRoute);
+
+    // Search input + live suggestions
+    const searchInput = $("searchInput");
+    const clearBtn = $("clearSearchBtn");
+    const dropdown = $("searchDropdown");
+
+    searchInput.addEventListener("input", () => {
+      const val = searchInput.value.trim();
+      clearBtn.classList.toggle("hidden", !val);
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(async () => {
+        if (!val) {
+          dropdown.classList.add("hidden");
+          state.filters.q = "";
+          await loadProducts();
+          return;
+        }
+        try {
+          const res = await api(`/api/products?q=${encodeURIComponent(val)}&limit=5`);
+          if (res.products.length) {
+            dropdown.innerHTML = res.products
+              .map(
+                (p) => `
+              <div class="search-suggest-item" data-open-product="${p.id}">
+                <img src="${esc(p.images[0])}" alt="" />
+                <div>
+                  <div style="font-weight:600; font-size:0.88rem;">${esc(p.title)}</div>
+                  <div class="muted-text">${inr(p.price)} · ${esc(p.subcategory)}</div>
+                </div>
+              </div>`
+              )
+              .join("");
+            dropdown.classList.remove("hidden");
+          } else {
+            dropdown.classList.add("hidden");
+          }
+        } catch {
+          dropdown.classList.add("hidden");
+        }
+      }, 220);
+    });
+
+    searchInput.addEventListener("keydown", async (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        dropdown.classList.add("hidden");
+        state.filters.q = searchInput.value.trim();
+        showView("viewHome");
+        await loadProducts();
+      }
+    });
+
+    clearBtn.addEventListener("click", async () => {
+      searchInput.value = "";
+      clearBtn.classList.add("hidden");
+      dropdown.classList.add("hidden");
+      state.filters.q = "";
+      await loadProducts();
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!$("searchWrap").contains(e.target)) {
+        dropdown.classList.add("hidden");
+      }
+    });
+
+    // Header actions
+    $("brandLogo").addEventListener("click", (e) => {
+      e.preventDefault();
+      resetAllFilters();
+      navigateTo("#home");
+    });
+    $("navSupplierBtn").addEventListener("click", () => navigateTo("#supplier"));
+    $("navOrdersBtn").addEventListener("click", () => navigateTo("#orders"));
+    $("navWishlistBtn").addEventListener("click", () => navigateTo("#wishlist"));
+    $("navProfileBtn").addEventListener("click", () => openAuthModal("login"));
+    $("navCartBtn").addEventListener("click", openCartDrawer);
+
+    $("heroShopBtn").addEventListener("click", () => {
+      $("catalogAnchor").scrollIntoView({ behavior: "smooth" });
+    });
+    $("heroSupplierBtn").addEventListener("click", () => navigateTo("#supplier"));
+
+    $("closeCartBtn").addEventListener("click", closeCartDrawer);
+    $("cartDrawerBackdrop").addEventListener("click", closeCartDrawer);
+    $("closeModalBtn").addEventListener("click", closeModal);
+    $("modalBackdrop").addEventListener("click", (e) => {
+      if (e.target === $("modalBackdrop")) closeModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeCartDrawer();
+        closeModal();
+      }
+    });
+
+    // Sidebar filter controls
+    $("clearFiltersBtn").addEventListener("click", resetAllFilters);
+    $("emptyResetBtn").addEventListener("click", resetAllFilters);
+    $("mobileFilterToggle").addEventListener("click", () => {
+      $("filterSidebar").classList.toggle("open");
+    });
+
+    $("applyPriceBtn").addEventListener("click", () => {
+      state.filters.min_price = $("minPriceInput").value;
+      state.filters.max_price = $("maxPriceInput").value;
+      loadProducts();
+    });
+
+    $("mTrustedCheck").addEventListener("change", (e) => {
+      state.filters.m_trusted = e.target.checked;
+      loadProducts();
+    });
+    $("codCheck").addEventListener("change", (e) => {
+      state.filters.cod = e.target.checked;
+      loadProducts();
+    });
+    $("sortSelect").addEventListener("change", (e) => {
+      state.filters.sort = e.target.value;
+      loadProducts();
+    });
+
+    // Delegated clicks across the app
+    document.addEventListener("click", async (e) => {
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-auth-tab], [data-demo-login], [data-sup-tab], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
+
+      // Simple ID-targeted actions
+      const btnId = e.target.id;
+      if (btnId === "clearSellerFilterBtn") {
+        state.filters.seller_id = "";
+        state.filters.seller_name = "";
+        await loadProducts();
+        return;
+      }
+      if (btnId === "emptyCartShopBtn") {
+        closeCartDrawer();
+        navigateTo("#home");
+        return;
+      }
+      if (btnId === "applyCouponBtn") {
+        const code = $("couponInput").value.trim().toUpperCase();
+        try {
+          state.cart = await api("/api/cart/coupon", {
+            method: "POST",
+            body: { coupon_code: code, payment_method: state.checkoutPayment },
+          });
+          state.couponCode = state.cart.coupon_code;
+          updateHeaderBadges();
+          renderCartDrawer();
+          toast(`Coupon ${state.couponCode} applied!`);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (btnId === "openCheckoutBtn") {
+        await openCheckoutModal();
+        return;
+      }
+      if (btnId === "toggleNewAddrBtn") {
+        $("savedAddrList").classList.toggle("hidden");
+        $("newAddrForm").classList.toggle("hidden");
+        e.target.textContent = $("newAddrForm").classList.contains("hidden") ? "+ Add New Address" : "Use Saved Address";
+        return;
+      }
+      if (btnId === "placeOrderBtn") {
+        await submitCheckoutOrder();
+        return;
+      }
+      if (btnId === "detailAddCartBtn" || btnId === "detailBuyNowBtn") {
+        const { data, size, color, returnType, resellEnabled, resellMargin } = state.detail;
+        try {
+          state.cart = await api("/api/cart", {
+            method: "POST",
+            body: {
+              product_id: data.product.id,
+              size,
+              color,
+              return_type: returnType,
+              quantity: 1,
+              resell_margin: resellEnabled ? resellMargin : 0,
+            },
+          });
+          updateHeaderBadges();
+          if (btnId === "detailBuyNowBtn") {
+            await openCheckoutModal();
+          } else {
+            toast("Added to your bag!");
+            openCartDrawer();
+          }
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (btnId === "detailWishBtn") {
+        await toggleWishlist(state.detail.data.product.id);
+        renderProductDetail();
+        return;
+      }
+      if (btnId === "detailShareBtn") {
+        const url = window.location.href;
+        navigator.clipboard?.writeText(url).catch(() => {});
+        toast("Product link copied to clipboard!");
+        return;
+      }
+      if (btnId === "checkPincodeBtn") {
+        const pin = $("pincodeInput").value.trim();
+        try {
+          const info = await api(`/api/pincode/${encodeURIComponent(pin)}`);
+          $("pincodeResult").innerHTML = `<span style="color:var(--green); font-weight:700;">✔ Deliverable to ${esc(info.region)} (${esc(info.pincode)})</span> — Free Delivery by <strong>${esc(info.estimated_date)}</strong> · COD Available`;
+        } catch (err) {
+          $("pincodeResult").innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+        }
+        return;
+      }
+      if (btnId === "copyResellPitchBtn") {
+        const p = state.detail.data.product;
+        const base = state.detail.returnType === "defect_only" ? p.defect_price : p.price;
+        const custPrice = base + Number(state.detail.resellMargin || 0);
+        const text = `✨ *${p.title}*\n💰 Price: ${inr(custPrice)} (Free Delivery + COD Available)\n📏 Sizes: ${(p.sizes || []).join(", ")}\n🧵 Fabric: ${p.fabric}\nReply to book yours today!`;
+        navigator.clipboard?.writeText(text).catch(() => {});
+        toast("WhatsApp catalog pitch copied!");
+        return;
+      }
+      if (btnId === "followSellerBtn") {
+        const sid = e.target.dataset.sellerId;
+        try {
+          const res = await api(`/api/sellers/${sid}/follow`, { method: "POST", body: {} });
+          state.detail.data.product.seller.is_following = res.following;
+          state.detail.data.product.seller.shop_followers = res.shop_followers;
+          renderProductDetail();
+          toast(res.following ? "Following supplier shop!" : "Unfollowed shop.");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (btnId === "viewSellerShopBtn") {
+        state.filters.seller_id = e.target.dataset.sellerId;
+        state.filters.seller_name = e.target.dataset.sellerName;
+        state.filters.category = "all";
+        navigateTo("#home");
+        showView("viewHome");
+        await loadProducts();
+        return;
+      }
+      if (btnId === "toggleReviewFormBtn") {
+        $("reviewForm").classList.toggle("hidden");
+        return;
+      }
+      if (btnId === "accountOrdersBtn") {
+        closeModal();
+        navigateTo("#orders");
+        return;
+      }
+      if (btnId === "accountWishlistBtn") {
+        closeModal();
+        navigateTo("#wishlist");
+        return;
+      }
+      if (btnId === "accountSupplierBtn") {
+        closeModal();
+        navigateTo("#supplier");
+        return;
+      }
+      if (btnId === "accountBecomeSupplierBtn") {
+        closeModal();
+        navigateTo("#supplier");
+        return;
+      }
+      if (btnId === "openSupplierAuthBtn") {
+        openAuthModal("register");
+        return;
+      }
+      if (btnId === "openAddProductBtn") {
+        openAddProductModal();
+        return;
+      }
+      if (btnId === "logoutBtn") {
+        await api("/api/auth/logout", { method: "POST", body: {} });
+        closeModal();
+        toast("Signed out.");
+        await bootstrap();
+        return;
+      }
+
+      if (!target) return;
+
+      if (target.dataset.nav) {
+        navigateTo(`#${target.dataset.nav}`);
+        return;
+      }
+      if (target.dataset.cat !== undefined) {
+        state.filters.category = target.dataset.cat;
+        state.filters.subcategory = "";
+        showView("viewHome");
+        renderCategoryControls();
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.subcat !== undefined) {
+        state.filters.subcategory = target.dataset.subcat;
+        renderCategoryControls();
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.min !== undefined && target.dataset.max !== undefined) {
+        document.querySelectorAll("#pricePresetList .chip-btn").forEach((b) => b.classList.remove("active"));
+        target.classList.add("active");
+        state.filters.min_price = target.dataset.min;
+        state.filters.max_price = target.dataset.max;
+        $("minPriceInput").value = target.dataset.min;
+        $("maxPriceInput").value = target.dataset.max;
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.rating !== undefined) {
+        document.querySelectorAll("#ratingFilterList .chip-btn").forEach((b) => b.classList.remove("active"));
+        target.classList.add("active");
+        state.filters.min_rating = target.dataset.rating;
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.discount !== undefined) {
+        document.querySelectorAll("#discountFilterList .chip-btn").forEach((b) => b.classList.remove("active"));
+        target.classList.add("active");
+        state.filters.min_discount = target.dataset.discount;
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.clearChip) {
+        const k = target.dataset.clearChip;
+        if (k === "price") {
+          state.filters.min_price = "";
+          state.filters.max_price = "";
+          $("minPriceInput").value = "";
+          $("maxPriceInput").value = "";
+        } else if (k === "category") {
+          state.filters.category = "all";
+          state.filters.subcategory = "";
+        } else if (k === "m_trusted") {
+          state.filters.m_trusted = false;
+          $("mTrustedCheck").checked = false;
+        } else if (k === "cod") {
+          state.filters.cod = false;
+          $("codCheck").checked = false;
+        } else if (k === "q") {
+          state.filters.q = "";
+          $("searchInput").value = "";
+          $("clearSearchBtn").classList.add("hidden");
+        } else {
+          state.filters[k] = "";
+        }
+        renderCategoryControls();
+        await loadProducts();
+        return;
+      }
+      if (target.dataset.toggleWish) {
+        e.stopPropagation();
+        await toggleWishlist(Number(target.dataset.toggleWish));
+        return;
+      }
+      if (target.dataset.openProduct) {
+        $("searchDropdown").classList.add("hidden");
+        navigateTo(`#product/${target.dataset.openProduct}`);
+        return;
+      }
+      if (target.dataset.quickAdd) {
+        e.stopPropagation();
+        try {
+          state.cart = await api("/api/cart", {
+            method: "POST",
+            body: { product_id: Number(target.dataset.quickAdd), quantity: 1 },
+          });
+          updateHeaderBadges();
+          toast("Added to bag!");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.returnType) {
+        state.detail.returnType = target.dataset.returnType;
+        renderProductDetail();
+        return;
+      }
+      if (target.dataset.pickSize) {
+        state.detail.size = target.dataset.pickSize;
+        renderProductDetail();
+        return;
+      }
+      if (target.dataset.pickColor) {
+        state.detail.color = target.dataset.pickColor;
+        renderProductDetail();
+        return;
+      }
+      if (target.dataset.resellPreset) {
+        state.detail.resellMargin = Number(target.dataset.resellPreset);
+        renderProductDetail();
+        return;
+      }
+      if (target.dataset.helpfulReview) {
+        const rid = target.dataset.helpfulReview;
+        const res = await api(`/api/reviews/${rid}/helpful`, { method: "POST", body: {} });
+        target.textContent = `👍 Helpful (${res.helpful_count})`;
+        return;
+      }
+      if (target.dataset.removeCart) {
+        state.cart = await api(`/api/cart/${target.dataset.removeCart}`, { method: "DELETE" });
+        updateHeaderBadges();
+        renderCartDrawer();
+        return;
+      }
+      if (target.dataset.cartQty) {
+        const cid = Number(target.dataset.cartQty);
+        const delta = Number(target.dataset.delta);
+        const item = state.cart.items.find((i) => i.id === cid);
+        if (!item) return;
+        try {
+          state.cart = await api(`/api/cart/${cid}`, {
+            method: "PATCH",
+            body: { quantity: Math.max(0, item.quantity + delta) },
+          });
+          updateHeaderBadges();
+          renderCartDrawer();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.toggleCartReturn) {
+        const cid = target.dataset.toggleCartReturn;
+        state.cart = await api(`/api/cart/${cid}`, {
+          method: "PATCH",
+          body: { return_type: target.dataset.nextReturn },
+        });
+        renderCartDrawer();
+        return;
+      }
+      if (target.dataset.pickCoupon) {
+        const code = target.dataset.pickCoupon;
+        try {
+          state.cart = await api("/api/cart/coupon", {
+            method: "POST",
+            body: { coupon_code: code, payment_method: state.checkoutPayment },
+          });
+          state.couponCode = state.cart.coupon_code;
+          renderCartDrawer();
+          toast(`Coupon ${state.couponCode} applied!`);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.cancelOrder) {
+        try {
+          await api(`/api/orders/${target.dataset.cancelOrder}/cancel`, { method: "POST", body: {} });
+          toast("Order cancelled & inventory restored.");
+          await openOrdersView();
+          await loadProducts();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.authTab) {
+        openAuthModal(target.dataset.authTab);
+        return;
+      }
+      if (target.dataset.demoLogin) {
+        try {
+          const res = await api("/api/auth/login", {
+            method: "POST",
+            body: { identifier: target.dataset.demoLogin, password: "Demo@123" },
+          });
+          closeModal();
+          toast(`Welcome back, ${res.user.name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.supTab) {
+        state.supplierTab = target.dataset.supTab;
+        renderSupplierDashboard();
+        return;
+      }
+      if (target.dataset.editSupProd) {
+        const prod = state.supplierDashboard.products.find((p) => p.id === Number(target.dataset.editSupProd));
+        if (prod) openEditProductModal(prod);
+        return;
+      }
+      if (target.dataset.delSupProd) {
+        try {
+          const res = await api(`/api/supplier/products/${target.dataset.delSupProd}`, { method: "DELETE" });
+          toast(res.archived ? "Product archived (had prior orders)." : "Product deleted.");
+          await openSupplierView();
+          await loadProducts();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.advanceOrderItem) {
+        try {
+          await api(`/api/supplier/orders/${target.dataset.advanceOrderItem}/status`, {
+            method: "PATCH",
+            body: { status: target.dataset.nextStatus },
+          });
+          toast(`Order marked as ${target.dataset.nextStatus}!`);
+          await openSupplierView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+
+    // Dynamic input / change handlers
+    document.addEventListener("change", async (e) => {
+      if (e.target.id === "resellToggle") {
+        state.detail.resellEnabled = e.target.checked;
+        renderProductDetail();
+      }
+      if (e.target.id === "regRole") {
+        $("regSupplierFields").classList.toggle("hidden", e.target.value !== "supplier");
+      }
+      if (e.target.name === "selectedAddress") {
+        state.selectedAddressId = Number(e.target.value);
+        document.querySelectorAll("#savedAddrList .return-option-card").forEach((el) => {
+          el.classList.toggle("active", el.querySelector("input").checked);
+        });
+      }
+      if (e.target.name === "payMethod") {
+        state.checkoutPayment = e.target.value;
+        document.querySelectorAll("[name='payMethod']").forEach((radio) => {
+          radio.closest(".return-option-card").classList.toggle("active", radio.checked);
+        });
+        await refreshCart(state.checkoutPayment);
+        const amtEl = $("checkoutPayableAmount");
+        if (amtEl && state.cart) {
+          amtEl.textContent = inr(state.cart.total_payable);
+          $("placeOrderBtn").textContent = `Place Order · ${inr(state.cart.total_payable)}`;
+        }
+      }
+      if (e.target.id === "npImageFile" && e.target.files[0]) {
+        const file = e.target.files[0];
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await api("/api/supplier/upload", {
+              method: "POST",
+              body: { filename: file.name, data_url: reader.result },
+            });
+            $("npImageUrl").value = res.url;
+            toast("Image uploaded!");
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+        reader.readAsDataURL(file);
+      }
+    });
+
+    document.addEventListener("input", (e) => {
+      if (e.target.id === "resellCustomInput") {
+        state.detail.resellMargin = Math.max(0, Number(e.target.value || 0));
+        const p = state.detail.data.product;
+        const base = state.detail.returnType === "defect_only" ? p.defect_price : p.price;
+        $("resellCustomerPrice").textContent = inr(base + state.detail.resellMargin);
+        $("resellProfitPill").textContent = `Your Profit: ${inr(state.detail.resellMargin)}`;
+      }
+    });
+
+    // Dynamic form submissions
+    document.addEventListener("submit", async (e) => {
+      if (e.target.id === "loginForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/login", {
+            method: "POST",
+            body: {
+              identifier: $("loginIdentifier").value.trim(),
+              password: $("loginPassword").value,
+            },
+          });
+          closeModal();
+          toast(`Welcome back, ${res.user.name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "registerForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/register", {
+            method: "POST",
+            body: {
+              name: $("regName").value.trim(),
+              phone: $("regPhone").value.trim(),
+              email: $("regEmail").value.trim(),
+              password: $("regPassword").value,
+              role: $("regRole").value,
+              shop_name: $("regShopName").value.trim(),
+              shop_city: $("regShopCity").value.trim(),
+            },
+          });
+          closeModal();
+          toast(`Welcome to TANVIR DRESSES, ${res.user.name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "activateSupplierForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/become-supplier", {
+            method: "POST",
+            body: {
+              shop_name: $("actShopName").value.trim(),
+              shop_city: $("actShopCity").value.trim(),
+            },
+          });
+          state.user = res.user;
+          updateHeaderBadges();
+          toast("Supplier Hub activated!");
+          await openSupplierView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "reviewForm") {
+        e.preventDefault();
+        const pid = state.detail.data.product.id;
+        try {
+          await api(`/api/products/${pid}/reviews`, {
+            method: "POST",
+            body: {
+              reviewer_name: $("revName").value.trim(),
+              rating: Number($("revRating").value),
+              title: $("revTitle").value.trim(),
+              comment: $("revComment").value.trim(),
+            },
+          });
+          toast("Thank you! Review published.");
+          await openProductDetail(pid);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "newAddrForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/addresses", {
+            method: "POST",
+            body: {
+              full_name: $("addrName").value.trim(),
+              phone: $("addrPhone").value.trim(),
+              house: $("addrHouse").value.trim(),
+              street: $("addrStreet").value.trim(),
+              pincode: $("addrPincode").value.trim(),
+              city: $("addrCity").value.trim(),
+              state: $("addrState").value.trim(),
+              address_type: $("addrType").value,
+              is_default: true,
+            },
+          });
+          state.selectedAddressId = res.address.id;
+          toast("Delivery address saved!");
+          await openCheckoutModal();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "addProductForm") {
+        e.preventDefault();
+        try {
+          await api("/api/supplier/products", {
+            method: "POST",
+            body: {
+              title: $("npTitle").value.trim(),
+              category_slug: $("npCategory").value,
+              subcategory: $("npSubcategory").value.trim(),
+              price: Number($("npPrice").value),
+              mrp: Number($("npMrp").value),
+              stock: Number($("npStock").value),
+              wrong_defect_discount: Number($("npDefectDisc").value || 0),
+              sizes: $("npSizes").value,
+              colors: $("npColors").value,
+              fabric: $("npFabric").value.trim(),
+              images: [$("npImageUrl").value.trim() || "/static/images/saree-banarasi.jpg"],
+              description: $("npDesc").value.trim(),
+            },
+          });
+          closeModal();
+          toast("Product published to marketplace!");
+          await openSupplierView();
+          await loadProducts();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "editProductForm") {
+        e.preventDefault();
+        const pid = e.target.dataset.prodId;
+        try {
+          await api(`/api/supplier/products/${pid}`, {
+            method: "PATCH",
+            body: {
+              title: $("epTitle").value.trim(),
+              price: Number($("epPrice").value),
+              mrp: Number($("epMrp").value),
+              stock: Number($("epStock").value),
+              is_active: $("epActive").value === "1",
+            },
+          });
+          closeModal();
+          toast("Product updated!");
+          await openSupplierView();
+          await loadProducts();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+  }
+
+  async function toggleWishlist(productId) {
+    try {
+      const res = await api("/api/wishlist/toggle", {
+        method: "POST",
+        body: { product_id: productId },
+      });
+      state.wishlistIds = new Set(res.wishlist_ids || []);
+      updateHeaderBadges();
+      document.querySelectorAll(`[data-toggle-wish="${productId}"]`).forEach((btn) => {
+        btn.classList.toggle("active", res.wishlisted);
+        btn.textContent = res.wishlisted ? "♥" : "♡";
+      });
+      if (window.location.hash === "#wishlist") {
+        await openWishlistView();
+      }
+      toast(res.wishlisted ? "Saved to Wishlist!" : "Removed from Wishlist.");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function submitCheckoutOrder() {
+    const newFormVisible = !$("newAddrForm").classList.contains("hidden");
+    const body = {
+      payment_method: state.checkoutPayment,
+      coupon_code: state.couponCode,
+    };
+
+    if (newFormVisible) {
+      body.address = {
+        full_name: $("addrName").value.trim(),
+        phone: $("addrPhone").value.trim(),
+        house: $("addrHouse").value.trim(),
+        street: $("addrStreet").value.trim(),
+        pincode: $("addrPincode").value.trim(),
+        city: $("addrCity").value.trim(),
+        state: $("addrState").value.trim(),
+        address_type: $("addrType").value,
+      };
+    } else if (state.selectedAddressId) {
+      body.address_id = state.selectedAddressId;
+    } else {
+      toast("Please select or add a delivery address.", "error");
+      return;
+    }
+
+    try {
+      const res = await api("/api/orders", { method: "POST", body });
+      const order = res.order;
+      state.couponCode = "";
+      await refreshCart();
+      await loadProducts();
+
+      openModal(
+        "Order Confirmed!",
+        `
+        <div style="text-align:center; padding:12px 6px;">
+          <div style="font-size:3rem; margin-bottom:8px;">🎉</div>
+          <h3>Thank you, ${esc(order.customer_name)}!</h3>
+          <p class="muted-text" style="margin:6px 0 16px;">Your order <code>${esc(order.order_number)}</code> is placed and confirmed.</p>
+          <div class="detail-card" style="text-align:left; background:#fafafc; margin-bottom:18px;">
+            <div class="price-breakdown" style="margin-bottom:0;">
+              <div class="price-breakdown-row"><span>Payment Method</span><strong>${esc(order.payment_method)} (${esc(order.payment_status)})</strong></div>
+              <div class="price-breakdown-row"><span>Total Amount</span><strong>${inr(order.total_payable)}</strong></div>
+              <div class="price-breakdown-row"><span>Estimated Delivery</span><strong>${esc(order.estimated_delivery)}</strong></div>
+              ${order.is_resell ? `<div class="price-breakdown-row" style="color:var(--brand-dark);"><span>Resell Margin Earned</span><strong>+${inr(order.resell_margin_total)}</strong></div>` : ""}
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; justify-content:center;">
+            <button type="button" class="btn btn-primary" id="goTrackOrderBtn">📦 Track Order</button>
+            <button type="button" class="btn btn-secondary" id="continueShopAfterOrderBtn">Continue Shopping</button>
+          </div>
+        </div>
+      `
+      );
+      $("goTrackOrderBtn").addEventListener("click", () => {
+        closeModal();
+        navigateTo("#orders");
+      });
+      $("continueShopAfterOrderBtn").addEventListener("click", () => {
+        closeModal();
+        navigateTo("#home");
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  wireEvents();
+  bootstrap();
+})();

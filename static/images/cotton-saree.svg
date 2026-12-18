@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 720" width="600" height="720">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2F8FC"/>
+      <stop offset="100%" stop-color="#E2EFF8"/>
+    </linearGradient>
+    <linearGradient id="sareeBlue" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#89C4EB"/>
+      <stop offset="55%" stop-color="#58A6DB"/>
+      <stop offset="100%" stop-color="#3C87BF"/>
+    </linearGradient>
+    <linearGradient id="silverZari" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D5DCE4"/>
+      <stop offset="50%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#B9C5D2"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="720" fill="url(#bg)"/>
+  <ellipse cx="300" cy="645" rx="150" ry="20" fill="#C1D4E3" opacity="0.55"/>
+  <!-- Blouse Piece -->
+  <path d="M210 115 L370 115 L395 190 L355 205 L340 165 L340 235 L240 235 L240 165 L225 205 L185 190 Z" fill="#4693CA"/>
+  <!-- Pleated Skirt Drape -->
+  <path d="M220 235 L365 235 L405 615 L195 615 Z" fill="url(#sareeBlue)"/>
+  <!-- Pleats -->
+  <line x1="255" y1="235" x2="240" y2="615" stroke="#3175A8" stroke-width="3" opacity="0.45"/>
+  <line x1="285" y1="235" x2="280" y2="615" stroke="#3175A8" stroke-width="3" opacity="0.45"/>
+  <line x1="315" y1="235" x2="320" y2="615" stroke="#3175A8" stroke-width="3" opacity="0.45"/>
+  <line x1="345" y1="235" x2="360" y2="615" stroke="#3175A8" stroke-width="3" opacity="0.45"/>
+  <!-- Bottom Silver Zari Border -->
+  <rect x="197" y="572" width="206" height="43" fill="url(#silverZari)" opacity="0.92"/>
+  <rect x="198" y="578" width="204" height="5" fill="#488EC2"/>
+  <!-- Pallu Drape Over Shoulder -->
+  <path d="M225 115 L292 115 L442 485 L345 505 L205 245 Z" fill="#68B2E3"/>
+  <!-- Pallu Silver Zari Borders -->
+  <path d="M225 115 L248 115 L370 498 L345 505 Z" fill="url(#silverZari)" opacity="0.95"/>
+  <path d="M275 115 L292 115 L442 485 L425 490 Z" fill="url(#silverZari)" opacity="0.9"/>
+  <!-- Pallu Zari End -->
+  <polygon points="345,505 442,485 458,548 360,570" fill="url(#silverZari)"/>
+  <!-- Delicate Buti Motifs -->
+  <g fill="#F3F7FB" opacity="0.88">
+    <polygon points="275,215 282,225 275,235 268,225"/>
+    <polygon points="315,285 322,295 315,305 308,295"/>
+    <polygon points="355,355 362,365 355,375 348,365"/>
+    <polygon points="265,375 272,385 265,395 258,385"/>
+    <polygon points="300,455 307,465 300,475 293,465"/>
+    <polygon points="240,490 247,500 240,510 233,500"/>
+    <polygon points="340,520 347,530 340,540 333,530"/>
+  </g>
+</svg>
