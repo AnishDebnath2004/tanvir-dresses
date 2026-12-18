@@ -20,6 +20,14 @@
       "dest": "/api/index.py?__path=/static/uploads/$1"
     },
     {
+      "src": "/supplier/?",
+      "dest": "/static/supplier.html"
+    },
+    {
+      "src": "/supplier/(.*)",
+      "dest": "/static/supplier.html"
+    },
+    {
       "handle": "filesystem"
     },
     {

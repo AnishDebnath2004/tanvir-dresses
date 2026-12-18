@@ -79,8 +79,12 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         client = HttpClient(self.base_url)
         for asset in (
             "/",
+            "/supplier",
+            "/supplier/",
             "/static/css/styles.css",
             "/static/js/app.js",
+            "/static/css/supplier.css",
+            "/static/js/supplier.js",
             "/static/images/tanvir-dresses-logo.png",
             "/static/images/tanvir-dresses-icon.png",
         ):
@@ -92,6 +96,14 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         html_text = html_bytes.decode("utf-8")
         self.assertIn("TANVIR DRESSES", html_text)
         self.assertNotIn("meesho", html_text.lower())
+        self.assertNotIn("viewSupplier", html_text)
+        self.assertIn('href="/supplier"', html_text)
+
+        _, sup_bytes = client.request("GET", "/supplier")
+        sup_text = sup_bytes.decode("utf-8")
+        self.assertIn("Supplier Studio", sup_text)
+        self.assertIn("/static/js/supplier.js", sup_text)
+        self.assertNotIn("/static/js/app.js", sup_text)
 
         status, cats = client.request("GET", "/api/categories")
         self.assertEqual(status, 200)

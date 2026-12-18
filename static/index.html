@@ -33,10 +33,10 @@
       </div>
 
       <nav class="header-actions" aria-label="Primary Actions">
-        <button type="button" class="nav-action-btn" id="navSupplierBtn">
+        <a href="/supplier" class="nav-action-btn" id="navSupplierBtn">
           <span class="nav-icon">🏪</span>
-          <span class="nav-label">Supplier Hub</span>
-        </button>
+          <span class="nav-label">Supplier Studio</span>
+        </a>
         <button type="button" class="nav-action-btn" id="navOrdersBtn">
           <span class="nav-icon">📦</span>
           <span class="nav-label">Orders</span>
@@ -76,7 +76,7 @@
             </div>
             <div class="hero-cta-row">
               <button type="button" class="btn btn-primary btn-lg" id="heroShopBtn">Explore Catalog</button>
-              <button type="button" class="btn btn-outline-light btn-lg" id="heroSupplierBtn">Sell at 0% Commission</button>
+              <a href="/supplier" class="btn btn-outline-light btn-lg" id="heroSupplierBtn">Sell at 0% Commission</a>
             </div>
           </div>
           <div class="hero-media">
@@ -226,11 +226,6 @@
         <div id="ordersList" class="orders-list"></div>
       </div>
     </section>
-
-    <!-- Supplier Hub View -->
-    <section id="viewSupplier" class="view-section hidden">
-      <div class="container" id="supplierContainer"></div>
-    </section>
   </main>
 
   <!-- Slide-Over Cart Drawer -->
@@ -278,7 +273,7 @@
       <div>
         <h4>Earn &amp; Sell</h4>
         <ul>
-          <li><a href="#supplier">Supplier Hub (0% Commission)</a></li>
+          <li><a href="/supplier">Supplier Studio (0% Commission)</a></li>
           <li><a href="#home">Resell &amp; Earn Margin</a></li>
           <li><a href="#orders">Track Your Orders</a></li>
         </ul>

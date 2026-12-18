@@ -158,6 +158,10 @@ class TanvirDressesHandlerMixin:
             self._send_file(STATIC_DIR / "index.html")
             return
 
+        if req_path in ("/supplier", "/supplier/", "/supplier.html") or req_path.startswith("/supplier/"):
+            self._send_file(STATIC_DIR / "supplier.html")
+            return
+
         if req_path.startswith("/static/uploads/"):
             rel_upload = req_path[len("/static/uploads/"):].lstrip("/")
             upload_root = UPLOAD_DIR.resolve()

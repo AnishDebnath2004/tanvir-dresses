@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TANVIR DRESSES Supplier Studio — Sell at 0% Commission</title>
+  <link rel="icon" type="image/png" href="/static/images/tanvir-dresses-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/supplier.css" />
+</head>
+<body>
+  <div id="supplierRoot">
+    <div class="loading-shell">
+      <img src="/static/images/tanvir-dresses-logo.png" alt="TANVIR DRESSES" class="brand-logo-img" />
+      <p class="muted-text">Loading Supplier Studio...</p>
+    </div>
+  </div>
+
+  <!-- Modal (Add / Edit Product) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" id="modalDialog">
+      <div class="modal-head">
+        <h3 id="modalTitle">Modal</h3>
+        <button type="button" class="icon-close" id="closeModalBtn" aria-label="Close dialog">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/js/supplier.js"></script>
+</body>
+</html>

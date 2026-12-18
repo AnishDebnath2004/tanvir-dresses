@@ -34,8 +34,6 @@
       resellEnabled: false,
       resellMargin: 80,
     },
-    supplierTab: "catalog",
-    supplierDashboard: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -88,7 +86,7 @@
   // Navigation & Views
   // ---------------------------------------------------------------------------
   function showView(viewId) {
-    ["viewHome", "viewProduct", "viewWishlist", "viewOrders", "viewSupplier"].forEach((id) => {
+    ["viewHome", "viewProduct", "viewWishlist", "viewOrders"].forEach((id) => {
       $(id).classList.toggle("hidden", id !== viewId);
     });
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -129,7 +127,7 @@
       return;
     }
     if (raw === "#supplier") {
-      await openSupplierView();
+      window.location.assign("/supplier");
       return;
     }
     showView("viewHome");
@@ -832,7 +830,7 @@
           <button type="button" class="btn btn-secondary" id="accountWishlistBtn">♡ View Wishlist</button>
           ${
             user.role === "supplier"
-              ? `<button type="button" class="btn btn-primary" id="accountSupplierBtn">🏪 Open Supplier Hub</button>`
+              ? `<button type="button" class="btn btn-primary" id="accountSupplierBtn">🏪 Open Supplier Studio</button>`
               : `<button type="button" class="btn btn-outline" id="accountBecomeSupplierBtn">🏪 Become a Supplier (0% Commission)</button>`
           }
           <button type="button" class="btn btn-danger-outline" id="logoutBtn">Sign Out</button>
@@ -1114,222 +1112,6 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Supplier Hub View
-  // ---------------------------------------------------------------------------
-  async function openSupplierView() {
-    showView("viewSupplier");
-    const box = $("supplierContainer");
-
-    if (!state.user || state.user.role !== "supplier") {
-      box.innerHTML = `
-        <div class="detail-card" style="max-width:680px; margin:20px auto; text-align:center; padding:32px;">
-          <div style="font-size:2.4rem; margin-bottom:8px;">🏪</div>
-          <h2>TANVIR DRESSES Supplier Hub — Sell at 0% Commission</h2>
-          <p class="muted-text" style="margin:10px 0 20px;">Manage products, upload catalog photos, track revenue, and fulfill buyer orders in real time.</p>
-          ${
-            !state.user
-              ? `<div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap;">
-                  <button type="button" class="btn btn-primary btn-lg" data-demo-login="supplier@tanvirdresses.demo">1-Click Demo Supplier Login</button>
-                  <button type="button" class="btn btn-outline btn-lg" id="openSupplierAuthBtn">Sign In / Register as Supplier</button>
-                </div>`
-              : `<form id="activateSupplierForm" class="form-grid" style="max-width:400px; margin:0 auto; text-align:left;">
-                  <div><label class="field-label">Your Shop Name</label><input class="field-input" id="actShopName" placeholder="e.g. Kashi Silk House" required /></div>
-                  <div><label class="field-label">City &amp; State</label><input class="field-input" id="actShopCity" value="Surat, Gujarat" required /></div>
-                  <button type="submit" class="btn btn-primary btn-lg">Activate Supplier Hub</button>
-                </form>`
-          }
-        </div>
-      `;
-      return;
-    }
-
-    const dash = await api("/api/supplier/dashboard");
-    state.supplierDashboard = dash;
-    renderSupplierDashboard();
-  }
-
-  function renderSupplierDashboard() {
-    const dash = state.supplierDashboard;
-    const s = dash.stats;
-    const tab = state.supplierTab;
-
-    $("supplierContainer").innerHTML = `
-      <div class="page-head">
-        <div>
-          <h2>🏪 ${esc(state.user.shop_name || state.user.name)} — Supplier Hub</h2>
-          <p class="muted-text">${esc(state.user.shop_city)} · 0% Commission · Direct Fulfillment</p>
-        </div>
-        <div style="display:flex; gap:10px;">
-          <button type="button" class="btn btn-primary" id="openAddProductBtn">+ Add New Product</button>
-          <button type="button" class="btn btn-secondary" data-nav="home">View Storefront</button>
-        </div>
-      </div>
-
-      <div class="kpi-grid">
-        <div class="kpi-card"><span class="muted-text">Total Revenue</span><strong>${inr(s.total_revenue)}</strong></div>
-        <div class="kpi-card"><span class="muted-text">Active Listings</span><strong>${s.active_listings}</strong></div>
-        <div class="kpi-card"><span class="muted-text">Pending Fulfillment</span><strong>${s.pending_orders}</strong></div>
-        <div class="kpi-card"><span class="muted-text">Shop Rating &amp; Followers</span><strong>${s.shop_rating} ★ · ${s.shop_followers}</strong></div>
-      </div>
-
-      <div class="tabs-row">
-        <button type="button" class="chip-btn ${tab === "catalog" ? "active" : ""}" data-sup-tab="catalog">Catalog (${dash.products.length})</button>
-        <button type="button" class="chip-btn ${tab === "orders" ? "active" : ""}" data-sup-tab="orders">Incoming Orders (${dash.orders.length})</button>
-      </div>
-
-      ${
-        tab === "catalog"
-          ? `<div class="data-table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock</th><th>Status</th><th>Actions</th></tr>
-                </thead>
-                <tbody>
-                  ${dash.products
-                    .map(
-                      (p) => `
-                    <tr>
-                      <td>
-                        <div style="display:flex; align-items:center; gap:10px;">
-                          <img src="${esc(p.images[0])}" alt="" style="width:44px; height:52px; object-fit:cover; border-radius:6px;" />
-                          <div><strong>${esc(p.title)}</strong><div class="muted-text">${esc(p.code)}</div></div>
-                        </div>
-                      </td>
-                      <td>${esc(p.category_slug)}</td>
-                      <td><strong>${inr(p.price)}</strong> <span class="price-mrp">${inr(p.mrp)}</span></td>
-                      <td>${p.stock}</td>
-                      <td><span class="status-pill ${p.is_active ? "Delivered" : "Cancelled"}">${p.is_active ? "Active" : "Paused"}</span></td>
-                      <td>
-                        <div style="display:flex; gap:6px;">
-                          <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
-                          <button type="button" class="btn btn-sm btn-danger-outline" data-del-sup-prod="${p.id}">Delete</button>
-                        </div>
-                      </td>
-                    </tr>`
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="data-table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Order #</th><th>Product</th><th>Customer</th><th>Qty &amp; Amount</th><th>Status</th><th>Fulfillment Action</th></tr>
-                </thead>
-                <tbody>
-                  ${
-                    dash.orders.length
-                      ? dash.orders
-                          .map((o) => {
-                            const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
-                            const nextStatus = nextMap[o.item_status];
-                            return `
-                            <tr>
-                              <td><strong>${esc(o.order_number)}</strong><div class="muted-text">${esc(o.payment_method)}</div></td>
-                              <td>${esc(o.product_title)}<div class="muted-text">Size: ${esc(o.size)}</div></td>
-                              <td>${esc(o.customer_name)}<div class="muted-text">${esc(o.shipping_city)}</div></td>
-                              <td>${o.quantity} × <strong>${inr(o.line_total)}</strong></td>
-                              <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
-                              <td>
-                                ${
-                                  nextStatus
-                                    ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
-                                    : `<span class="muted-text">—</span>`
-                                }
-                              </td>
-                            </tr>`;
-                          })
-                          .join("")
-                      : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No customer orders received yet.</td></tr>`
-                  }
-                </tbody>
-              </table>
-            </div>`
-      }
-    `;
-  }
-
-  function openAddProductModal() {
-    openModal(
-      "Add New Catalog Product",
-      `
-      <form id="addProductForm" class="form-grid">
-        <div>
-          <label class="field-label">Product Title</label>
-          <input class="field-input" id="npTitle" placeholder="e.g. Banarasi Organza Embroidered Saree" required />
-        </div>
-        <div class="form-grid-2">
-          <div>
-            <label class="field-label">Category</label>
-            <select class="field-input" id="npCategory">
-              ${state.categories.map((c) => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join("")}
-            </select>
-          </div>
-          <div>
-            <label class="field-label">Subcategory</label>
-            <input class="field-input" id="npSubcategory" value="Sarees" required />
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Selling Price (₹)</label><input type="number" class="field-input" id="npPrice" min="49" value="499" required /></div>
-          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="npMrp" min="49" value="1299" required /></div>
-        </div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Stock Quantity</label><input type="number" class="field-input" id="npStock" min="1" value="35" required /></div>
-          <div><label class="field-label">Defect-Return Discount (₹)</label><input type="number" class="field-input" id="npDefectDisc" min="0" value="25" /></div>
-        </div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Sizes (comma separated)</label><input class="field-input" id="npSizes" value="S, M, L, XL" /></div>
-          <div><label class="field-label">Colors (comma separated)</label><input class="field-input" id="npColors" value="Magenta, Royal Blue" /></div>
-        </div>
-        <div>
-          <label class="field-label">Fabric / Material</label>
-          <input class="field-input" id="npFabric" value="Pure Cotton Blend" />
-        </div>
-        <div>
-          <label class="field-label">Product Image (Upload Photo or Use Preset Path)</label>
-          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <input type="file" id="npImageFile" accept=".png,.jpg,.jpeg,.webp,.svg" />
-            <input type="text" class="field-input" id="npImageUrl" value="/static/images/saree-banarasi.jpg" />
-          </div>
-        </div>
-        <div>
-          <label class="field-label">Description</label>
-          <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with free delivery and easy returns.</textarea>
-        </div>
-        <button type="submit" class="btn btn-primary btn-lg">Publish Product</button>
-      </form>
-    `
-    );
-  }
-
-  function openEditProductModal(prod) {
-    openModal(
-      `Edit ${prod.code}`,
-      `
-      <form id="editProductForm" data-prod-id="${prod.id}" class="form-grid">
-        <div><label class="field-label">Title</label><input class="field-input" id="epTitle" value="${esc(prod.title)}" required /></div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Price (₹)</label><input type="number" class="field-input" id="epPrice" value="${prod.price}" min="49" required /></div>
-          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="epMrp" value="${prod.mrp}" min="49" required /></div>
-        </div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Stock</label><input type="number" class="field-input" id="epStock" value="${prod.stock}" min="0" required /></div>
-          <div>
-            <label class="field-label">Listing Status</label>
-            <select class="field-input" id="epActive">
-              <option value="1" ${prod.is_active ? "selected" : ""}>Active</option>
-              <option value="0" ${!prod.is_active ? "selected" : ""}>Paused</option>
-            </select>
-          </div>
-        </div>
-        <button type="submit" class="btn btn-primary">Save Changes</button>
-      </form>
-    `
-    );
-  }
-
-  // ---------------------------------------------------------------------------
   // Global Event Wiring
   // ---------------------------------------------------------------------------
   let searchTimer = null;
@@ -1408,7 +1190,6 @@
       resetAllFilters();
       navigateTo("#home");
     });
-    $("navSupplierBtn").addEventListener("click", () => navigateTo("#supplier"));
     $("navOrdersBtn").addEventListener("click", () => navigateTo("#orders"));
     $("navWishlistBtn").addEventListener("click", () => navigateTo("#wishlist"));
     $("navProfileBtn").addEventListener("click", () => openAuthModal("login"));
@@ -1417,7 +1198,6 @@
     $("heroShopBtn").addEventListener("click", () => {
       $("catalogAnchor").scrollIntoView({ behavior: "smooth" });
     });
-    $("heroSupplierBtn").addEventListener("click", () => navigateTo("#supplier"));
 
     $("closeCartBtn").addEventListener("click", closeCartDrawer);
     $("cartDrawerBackdrop").addEventListener("click", closeCartDrawer);
@@ -1460,7 +1240,7 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-auth-tab], [data-demo-login], [data-sup-tab], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-auth-tab], [data-demo-login]");
 
       // Simple ID-targeted actions
       const btnId = e.target.id;
@@ -1597,22 +1377,9 @@
         navigateTo("#wishlist");
         return;
       }
-      if (btnId === "accountSupplierBtn") {
+      if (btnId === "accountSupplierBtn" || btnId === "accountBecomeSupplierBtn") {
         closeModal();
-        navigateTo("#supplier");
-        return;
-      }
-      if (btnId === "accountBecomeSupplierBtn") {
-        closeModal();
-        navigateTo("#supplier");
-        return;
-      }
-      if (btnId === "openSupplierAuthBtn") {
-        openAuthModal("register");
-        return;
-      }
-      if (btnId === "openAddProductBtn") {
-        openAddProductModal();
+        window.location.assign("/supplier");
         return;
       }
       if (btnId === "logoutBtn") {
@@ -1820,39 +1587,6 @@
         }
         return;
       }
-      if (target.dataset.supTab) {
-        state.supplierTab = target.dataset.supTab;
-        renderSupplierDashboard();
-        return;
-      }
-      if (target.dataset.editSupProd) {
-        const prod = state.supplierDashboard.products.find((p) => p.id === Number(target.dataset.editSupProd));
-        if (prod) openEditProductModal(prod);
-        return;
-      }
-      if (target.dataset.delSupProd) {
-        try {
-          const res = await api(`/api/supplier/products/${target.dataset.delSupProd}`, { method: "DELETE" });
-          toast(res.archived ? "Product archived (had prior orders)." : "Product deleted.");
-          await openSupplierView();
-          await loadProducts();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-        return;
-      }
-      if (target.dataset.advanceOrderItem) {
-        try {
-          await api(`/api/supplier/orders/${target.dataset.advanceOrderItem}/status`, {
-            method: "PATCH",
-            body: { status: target.dataset.nextStatus },
-          });
-          toast(`Order marked as ${target.dataset.nextStatus}!`);
-          await openSupplierView();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      }
     });
 
     // Dynamic input / change handlers
@@ -1881,23 +1615,6 @@
           amtEl.textContent = inr(state.cart.total_payable);
           $("placeOrderBtn").textContent = `Place Order · ${inr(state.cart.total_payable)}`;
         }
-      }
-      if (e.target.id === "npImageFile" && e.target.files[0]) {
-        const file = e.target.files[0];
-        const reader = new FileReader();
-        reader.onload = async () => {
-          try {
-            const res = await api("/api/supplier/upload", {
-              method: "POST",
-              body: { filename: file.name, data_url: reader.result },
-            });
-            $("npImageUrl").value = res.url;
-            toast("Image uploaded!");
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        };
-        reader.readAsDataURL(file);
       }
     });
 
@@ -1954,25 +1671,6 @@
         }
       }
 
-      if (e.target.id === "activateSupplierForm") {
-        e.preventDefault();
-        try {
-          const res = await api("/api/auth/become-supplier", {
-            method: "POST",
-            body: {
-              shop_name: $("actShopName").value.trim(),
-              shop_city: $("actShopCity").value.trim(),
-            },
-          });
-          state.user = res.user;
-          updateHeaderBadges();
-          toast("Supplier Hub activated!");
-          await openSupplierView();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      }
-
       if (e.target.id === "reviewForm") {
         e.preventDefault();
         const pid = state.detail.data.product.id;
@@ -2013,58 +1711,6 @@
           state.selectedAddressId = res.address.id;
           toast("Delivery address saved!");
           await openCheckoutModal();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      }
-
-      if (e.target.id === "addProductForm") {
-        e.preventDefault();
-        try {
-          await api("/api/supplier/products", {
-            method: "POST",
-            body: {
-              title: $("npTitle").value.trim(),
-              category_slug: $("npCategory").value,
-              subcategory: $("npSubcategory").value.trim(),
-              price: Number($("npPrice").value),
-              mrp: Number($("npMrp").value),
-              stock: Number($("npStock").value),
-              wrong_defect_discount: Number($("npDefectDisc").value || 0),
-              sizes: $("npSizes").value,
-              colors: $("npColors").value,
-              fabric: $("npFabric").value.trim(),
-              images: [$("npImageUrl").value.trim() || "/static/images/saree-banarasi.jpg"],
-              description: $("npDesc").value.trim(),
-            },
-          });
-          closeModal();
-          toast("Product published to marketplace!");
-          await openSupplierView();
-          await loadProducts();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      }
-
-      if (e.target.id === "editProductForm") {
-        e.preventDefault();
-        const pid = e.target.dataset.prodId;
-        try {
-          await api(`/api/supplier/products/${pid}`, {
-            method: "PATCH",
-            body: {
-              title: $("epTitle").value.trim(),
-              price: Number($("epPrice").value),
-              mrp: Number($("epMrp").value),
-              stock: Number($("epStock").value),
-              is_active: $("epActive").value === "1",
-            },
-          });
-          closeModal();
-          toast("Product updated!");
-          await openSupplierView();
-          await loadProducts();
         } catch (err) {
           toast(err.message, "error");
         }

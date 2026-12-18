@@ -1,0 +1,813 @@
+(() => {
+  "use strict";
+
+  const state = {
+    user: null,
+    categories: [],
+    dashboard: null,
+    view: "overview",
+    authTab: "login",
+    catalogFilter: "all",
+    catalogQuery: "",
+    orderFilter: "all",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function inr(num) {
+    return "₹" + Number(num || 0).toLocaleString("en-IN");
+  }
+
+  function toast(message, type = "success") {
+    const box = $("toastContainer");
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    box.appendChild(el);
+    setTimeout(() => el.remove(), 3400);
+  }
+
+  async function api(url, options = {}) {
+    const opts = {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    };
+    if (opts.body && typeof opts.body !== "string") {
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function openModal(title, html) {
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = html;
+    $("modalBackdrop").classList.remove("hidden");
+  }
+
+  function closeModal() {
+    $("modalBackdrop").classList.add("hidden");
+    $("modalBody").innerHTML = "";
+  }
+
+  async function bootstrap() {
+    try {
+      const [me, cats] = await Promise.all([api("/api/me"), api("/api/categories")]);
+      state.user = me.user;
+      state.categories = cats.categories || [];
+
+      if (state.user && state.user.role === "supplier") {
+        state.dashboard = await api("/api/supplier/dashboard");
+        renderWorkspace();
+      } else {
+        state.dashboard = null;
+        renderLanding();
+      }
+    } catch (err) {
+      $("supplierRoot").innerHTML = `
+        <div class="loading-shell">
+          <h3>Unable to load Supplier Studio</h3>
+          <p class="muted-text">${esc(err.message)}</p>
+          <a href="/" class="btn btn-outline">Back to Storefront</a>
+        </div>`;
+      toast(err.message, "error");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Landing / Onboarding (Guest or Buyer)
+  // ---------------------------------------------------------------------------
+  function renderLanding() {
+    const isBuyer = state.user && state.user.role !== "supplier";
+    const tab = state.authTab;
+
+    $("supplierRoot").innerHTML = `
+      <header class="portal-header">
+        <div class="portal-header-inner">
+          <div class="portal-brand-lockup">
+            <a href="/supplier" aria-label="TANVIR DRESSES Supplier Studio">
+              <img src="/static/images/tanvir-dresses-logo.png" alt="TANVIR DRESSES" class="brand-logo-img" />
+            </a>
+            <span class="studio-badge">Supplier Studio</span>
+          </div>
+          <a href="/" class="btn btn-secondary btn-sm">← Back to Storefront</a>
+        </div>
+      </header>
+
+      <main class="landing-wrap">
+        <section class="landing-hero">
+          <div class="landing-kicker">✨ Dedicated Seller &amp; Catalog Platform</div>
+          <h1>Grow Your Dress &amp; Apparel Brand at 0% Commission</h1>
+          <p>List ethnic sarees, kurtis, western dresses, menswear, and kids collections directly to shoppers and WhatsApp resellers nationwide — keep 100% of your selling price.</p>
+
+          <div class="pillar-grid">
+            <div class="pillar-card">
+              <strong>0% Commission</strong>
+              <span>Keep every rupee you earn with transparent direct payouts.</span>
+            </div>
+            <div class="pillar-card">
+              <strong>Live Catalog Sync</strong>
+              <span>Products and stock updates appear immediately on the storefront.</span>
+            </div>
+            <div class="pillar-card">
+              <strong>4-Stage Dispatch</strong>
+              <span>Track Placed → Packed → Shipped → Delivered in real time.</span>
+            </div>
+          </div>
+
+          <div class="steps-strip">
+            <div class="step-mini"><b>1. Open Your Shop</b>Sign in or register your boutique/loom in 30 seconds.</div>
+            <div class="step-mini"><b>2. Upload Catalog</b>Add photos, sizes, colors, and defect-return discounts.</div>
+            <div class="step-mini"><b>3. Fulfill Orders</b>Mark orders packed and shipped as buyers check out.</div>
+          </div>
+        </section>
+
+        <section class="auth-panel">
+          ${
+            isBuyer
+              ? `
+                <h2>Activate Your Seller Shop</h2>
+                <p class="muted-text" style="margin-bottom:16px;">Signed in as <strong>${esc(state.user.name)}</strong> (${esc(state.user.email)}). Upgrade this account to start selling at 0% commission.</p>
+                <form id="activateSupplierForm" class="form-grid">
+                  <div>
+                    <label class="field-label">Shop / Brand Name</label>
+                    <input class="field-input" id="actShopName" placeholder="e.g. Kashi Silk House" required />
+                  </div>
+                  <div>
+                    <label class="field-label">City &amp; State</label>
+                    <input class="field-input" id="actShopCity" value="Surat, Gujarat" required />
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-lg">Launch Supplier Studio</button>
+                  <button type="button" class="btn btn-secondary" id="logoutSupplierBtn">Sign Out &amp; Switch Account</button>
+                </form>
+              `
+              : `
+                <h2>Supplier Studio Access</h2>
+                <p class="muted-text">Sign in to your seller dashboard or register a new shop.</p>
+
+                <div class="tabs-row">
+                  <button type="button" class="chip-btn ${tab === "login" ? "active" : ""}" data-auth-tab="login">Seller Sign In</button>
+                  <button type="button" class="chip-btn ${tab === "register" ? "active" : ""}" data-auth-tab="register">Register New Shop</button>
+                </div>
+
+                <div class="demo-box">
+                  <div class="field-label" style="margin-bottom:8px;">⚡ Instant Demo Supplier Login (Password: <code>Demo@123</code>)</div>
+                  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm btn-primary" data-demo-login="supplier@tanvirdresses.demo">Radha Silk Looms</button>
+                    <button type="button" class="btn btn-sm btn-outline" data-demo-login="urban@tanvirdresses.demo">UrbanThread Studio</button>
+                  </div>
+                </div>
+
+                <form id="supplierLoginForm" class="form-grid ${tab === "login" ? "" : "hidden"}">
+                  <div>
+                    <label class="field-label">Seller Email or Phone</label>
+                    <input type="text" class="field-input" id="supLoginId" placeholder="supplier@tanvirdresses.demo" required />
+                  </div>
+                  <div>
+                    <label class="field-label">Password</label>
+                    <input type="password" class="field-input" id="supLoginPassword" placeholder="Minimum 6 characters" required />
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-lg">Sign In to Supplier Studio</button>
+                </form>
+
+                <form id="supplierRegisterForm" class="form-grid ${tab === "register" ? "" : "hidden"}">
+                  <div class="form-grid-2">
+                    <div>
+                      <label class="field-label">Your Full Name</label>
+                      <input type="text" class="field-input" id="supRegName" required />
+                    </div>
+                    <div>
+                      <label class="field-label">Mobile (Optional)</label>
+                      <input type="tel" class="field-input" id="supRegPhone" maxlength="10" placeholder="9876543210" />
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div>
+                      <label class="field-label">Shop / Brand Name</label>
+                      <input type="text" class="field-input" id="supRegShop" placeholder="e.g. Vastra Couture" required />
+                    </div>
+                    <div>
+                      <label class="field-label">City &amp; State</label>
+                      <input type="text" class="field-input" id="supRegCity" value="Surat, Gujarat" required />
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div>
+                      <label class="field-label">Business Email</label>
+                      <input type="email" class="field-input" id="supRegEmail" required />
+                    </div>
+                    <div>
+                      <label class="field-label">Password</label>
+                      <input type="password" class="field-input" id="supRegPassword" minlength="6" required />
+                    </div>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-lg">Create Supplier Account</button>
+                </form>
+              `
+          }
+        </section>
+      </main>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Authenticated Seller Workspace
+  // ---------------------------------------------------------------------------
+  function renderWorkspace() {
+    const dash = state.dashboard;
+    const stats = dash.stats;
+    const view = state.view;
+    const viewMeta = {
+      overview: { title: "Seller Overview", sub: "Monitor revenue, catalog stock, and pending dispatches." },
+      catalog: { title: "Catalog Manager", sub: "Add new dresses, upload photos, update stock, or pause listings." },
+      orders: { title: "Orders & Fulfillment", sub: "Advance customer orders from Placed through Delivered." },
+    }[view];
+
+    $("supplierRoot").innerHTML = `
+      <div class="studio-shell">
+        <aside class="studio-sidebar">
+          <div class="sidebar-brand-card">
+            <img src="/static/images/tanvir-dresses-logo.png" alt="TANVIR DRESSES" class="brand-logo-img" />
+            <span class="studio-badge">Seller</span>
+          </div>
+
+          <div class="shop-profile-card">
+            <strong>🏪 ${esc(state.user.shop_name || state.user.name)}</strong>
+            <div class="shop-profile-meta">${esc(state.user.shop_city)} · ${stats.shop_rating} ★ · ${stats.shop_followers} Followers</div>
+          </div>
+
+          <nav class="sidebar-nav" aria-label="Supplier Navigation">
+            <button type="button" class="nav-item-btn ${view === "overview" ? "active" : ""}" data-sup-view="overview">
+              <span>📊 Overview</span>
+            </button>
+            <button type="button" class="nav-item-btn ${view === "catalog" ? "active" : ""}" data-sup-view="catalog">
+              <span>👗 Catalog</span>
+              <span class="nav-count">${dash.products.length}</span>
+            </button>
+            <button type="button" class="nav-item-btn ${view === "orders" ? "active" : ""}" data-sup-view="orders">
+              <span>📦 Orders</span>
+              <span class="nav-count">${stats.pending_orders}</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-footer">
+            <a href="/" target="_blank" rel="noopener" class="sidebar-link-btn">View Live Storefront ↗</a>
+            <button type="button" class="sidebar-link-btn" id="logoutSupplierBtn">Sign Out</button>
+          </div>
+        </aside>
+
+        <div class="studio-main">
+          <header class="studio-topbar">
+            <div>
+              <h2>${viewMeta.title}</h2>
+              <p class="muted-text">${viewMeta.sub}</p>
+            </div>
+            <div style="display:flex; gap:10px; align-items:center;">
+              <button type="button" class="btn btn-primary" id="openAddProductBtn">+ Add New Product</button>
+            </div>
+          </header>
+
+          <main class="studio-content">
+            ${view === "overview" ? renderOverviewView(dash) : view === "catalog" ? renderCatalogView(dash) : renderOrdersView(dash)}
+          </main>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOverviewView(dash) {
+    const s = dash.stats;
+    const pendingOrders = dash.orders.filter((o) => ["Placed", "Packed", "Shipped"].includes(o.item_status));
+    const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
+
+    return `
+      <div class="kpi-grid">
+        <div class="kpi-card"><span>Total Revenue (0% Fee)</span><strong>${inr(s.total_revenue)}</strong></div>
+        <div class="kpi-card"><span>Active Listings</span><strong>${s.active_listings}</strong></div>
+        <div class="kpi-card"><span>Pending Fulfillment</span><strong>${s.pending_orders}</strong></div>
+        <div class="kpi-card"><span>Shop Rating &amp; Followers</span><strong>${s.shop_rating} ★ · ${s.shop_followers}</strong></div>
+      </div>
+
+      <div class="overview-grid">
+        <section class="panel-card">
+          <div class="panel-head">
+            <h3>Orders Needing Dispatch</h3>
+            <button type="button" class="btn-link" data-sup-view="orders">View All (${dash.orders.length}) →</button>
+          </div>
+          <div class="mini-list">
+            ${
+              pendingOrders.length
+                ? pendingOrders
+                    .slice(0, 5)
+                    .map((o) => {
+                      const nextStatus = nextMap[o.item_status];
+                      return `
+                        <div class="mini-row">
+                          <div>
+                            <strong>${esc(o.order_number)} · ${esc(o.product_title)}</strong>
+                            <div class="muted-text">${esc(o.customer_name)} (${esc(o.shipping_city)}) · ${o.quantity} × ${inr(o.line_total)}</div>
+                          </div>
+                          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                            <span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span>
+                            ${
+                              nextStatus
+                                ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
+                                : ""
+                            }
+                          </div>
+                        </div>`;
+                    })
+                    .join("")
+                : `<p class="muted-text" style="margin:8px 0;">All orders have been delivered or fulfilled.</p>`
+            }
+          </div>
+        </section>
+
+        <section class="panel-card">
+          <div class="panel-head">
+            <h3>Catalog Health</h3>
+            <button type="button" class="btn-link" data-sup-view="catalog">Manage Catalog →</button>
+          </div>
+          <div class="mini-list">
+            ${
+              dash.products.length
+                ? dash.products
+                    .slice(0, 5)
+                    .map(
+                      (p) => `
+                        <div class="mini-row">
+                          <div class="prod-cell">
+                            <img src="${esc(p.images[0])}" alt="" />
+                            <div>
+                              <strong style="font-size:0.88rem;">${esc(p.title)}</strong>
+                              <div class="muted-text">${esc(p.code)} · Stock: <strong>${p.stock}</strong> · ${inr(p.price)}</div>
+                            </div>
+                          </div>
+                          <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
+                        </div>`
+                    )
+                    .join("")
+                : `<p class="muted-text">No listings yet. Click "+ Add New Product" to publish your first item.</p>`
+            }
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  function renderCatalogView(dash) {
+    const q = state.catalogQuery.trim().toLowerCase();
+    const filtered = dash.products.filter((p) => {
+      if (state.catalogFilter === "active" && !p.is_active) return false;
+      if (state.catalogFilter === "paused" && p.is_active) return false;
+      if (q && !`${p.title} ${p.code} ${p.category_slug} ${p.subcategory}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    return `
+      <div class="toolbar-row">
+        <div class="filter-pills">
+          <button type="button" class="chip-btn ${state.catalogFilter === "all" ? "active" : ""}" data-cat-filter="all">All (${dash.products.length})</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "active" ? "active" : ""}" data-cat-filter="active">Active</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "paused" ? "active" : ""}" data-cat-filter="paused">Paused</button>
+        </div>
+        <div class="search-box">
+          <input type="search" id="supCatalogSearch" class="field-input" value="${esc(state.catalogQuery)}" placeholder="Search SKU, title, or category..." />
+        </div>
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock</th><th>Status</th><th>Actions</th></tr>
+          </thead>
+          <tbody>
+            ${
+              filtered.length
+                ? filtered
+                    .map(
+                      (p) => `
+                        <tr>
+                          <td>
+                            <div class="prod-cell">
+                              <img src="${esc(p.images[0])}" alt="" />
+                              <div><strong>${esc(p.title)}</strong><div class="muted-text">${esc(p.code)} · ${esc(p.subcategory)}</div></div>
+                            </div>
+                          </td>
+                          <td>${esc(p.category_slug)}</td>
+                          <td><strong>${inr(p.price)}</strong><span class="price-mrp">${inr(p.mrp)}</span></td>
+                          <td>${p.stock}</td>
+                          <td><span class="status-pill ${p.is_active ? "Active" : "Paused"}">${p.is_active ? "Active" : "Paused"}</span></td>
+                          <td>
+                            <div style="display:flex; gap:6px;">
+                              <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
+                              <button type="button" class="btn btn-sm btn-danger-outline" data-del-sup-prod="${p.id}">Delete</button>
+                            </div>
+                          </td>
+                        </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No products match this filter.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderOrdersView(dash) {
+    const filtered = dash.orders.filter((o) => state.orderFilter === "all" || o.item_status === state.orderFilter);
+    const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
+    const statuses = ["all", "Placed", "Packed", "Shipped", "Delivered", "Cancelled"];
+
+    return `
+      <div class="filter-pills">
+        ${statuses
+          .map(
+            (st) => `<button type="button" class="chip-btn ${state.orderFilter === st ? "active" : ""}" data-ord-filter="${st}">${st === "all" ? `All Orders (${dash.orders.length})` : st}</button>`
+          )
+          .join("")}
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Order #</th><th>Product</th><th>Customer</th><th>Qty &amp; Amount</th><th>Status</th><th>Fulfillment Action</th></tr>
+          </thead>
+          <tbody>
+            ${
+              filtered.length
+                ? filtered
+                    .map((o) => {
+                      const nextStatus = nextMap[o.item_status];
+                      return `
+                        <tr>
+                          <td><strong>${esc(o.order_number)}</strong><div class="muted-text">${esc(o.payment_method)}</div></td>
+                          <td>
+                            <div class="prod-cell">
+                              <img src="${esc(o.product_image)}" alt="" />
+                              <div><strong>${esc(o.product_title)}</strong><div class="muted-text">Size: ${esc(o.size)}</div></div>
+                            </div>
+                          </td>
+                          <td>${esc(o.customer_name)}<div class="muted-text">${esc(o.shipping_city)}</div></td>
+                          <td>${o.quantity} × <strong>${inr(o.line_total)}</strong></td>
+                          <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
+                          <td>
+                            ${
+                              nextStatus
+                                ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
+                                : `<span class="muted-text">—</span>`
+                            }
+                          </td>
+                        </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No orders in this status.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Product Modals
+  // ---------------------------------------------------------------------------
+  function openAddProductModal() {
+    openModal(
+      "Add New Catalog Product",
+      `
+      <form id="addProductForm" class="form-grid">
+        <div>
+          <label class="field-label">Product Title</label>
+          <input class="field-input" id="npTitle" placeholder="e.g. Banarasi Organza Embroidered Saree" required />
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Category</label>
+            <select class="field-input" id="npCategory">
+              ${state.categories.map((c) => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <label class="field-label">Subcategory</label>
+            <input class="field-input" id="npSubcategory" value="Sarees" required />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Selling Price (₹)</label><input type="number" class="field-input" id="npPrice" min="49" value="499" required /></div>
+          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="npMrp" min="49" value="1299" required /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Stock Quantity</label><input type="number" class="field-input" id="npStock" min="1" value="35" required /></div>
+          <div><label class="field-label">Defect-Return Discount (₹)</label><input type="number" class="field-input" id="npDefectDisc" min="0" value="25" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Sizes (comma separated)</label><input class="field-input" id="npSizes" value="S, M, L, XL" /></div>
+          <div><label class="field-label">Colors (comma separated)</label><input class="field-input" id="npColors" value="Magenta, Royal Blue" /></div>
+        </div>
+        <div>
+          <label class="field-label">Fabric / Material</label>
+          <input class="field-input" id="npFabric" value="Pure Cotton Blend" />
+        </div>
+        <div>
+          <label class="field-label">Product Image (Upload Photo or Use Preset Path)</label>
+          <div class="upload-preview-row">
+            <img src="/static/images/saree-banarasi.jpg" id="npImagePreview" class="upload-preview-img" alt="Preview" />
+            <div style="flex:1; display:grid; gap:6px;">
+              <input type="file" id="npImageFile" accept=".png,.jpg,.jpeg,.webp,.svg" />
+              <input type="text" class="field-input" id="npImageUrl" value="/static/images/saree-banarasi.jpg" />
+            </div>
+          </div>
+        </div>
+        <div>
+          <label class="field-label">Description</label>
+          <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with free delivery and easy returns.</textarea>
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg">Publish Product</button>
+      </form>
+      `
+    );
+  }
+
+  function openEditProductModal(prod) {
+    openModal(
+      `Edit ${prod.code}`,
+      `
+      <form id="editProductForm" data-prod-id="${prod.id}" class="form-grid">
+        <div><label class="field-label">Title</label><input class="field-input" id="epTitle" value="${esc(prod.title)}" required /></div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Price (₹)</label><input type="number" class="field-input" id="epPrice" value="${prod.price}" min="49" required /></div>
+          <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="epMrp" value="${prod.mrp}" min="49" required /></div>
+        </div>
+        <div class="form-grid-2">
+          <div><label class="field-label">Stock</label><input type="number" class="field-input" id="epStock" value="${prod.stock}" min="0" required /></div>
+          <div>
+            <label class="field-label">Listing Status</label>
+            <select class="field-input" id="epActive">
+              <option value="1" ${prod.is_active ? "selected" : ""}>Active</option>
+              <option value="0" ${!prod.is_active ? "selected" : ""}>Paused</option>
+            </select>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Save Changes</button>
+      </form>
+      `
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event Wiring
+  // ---------------------------------------------------------------------------
+  function wireEvents() {
+    $("closeModalBtn").addEventListener("click", closeModal);
+    $("modalBackdrop").addEventListener("click", (e) => {
+      if (e.target === $("modalBackdrop")) closeModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeModal();
+    });
+
+    document.addEventListener("click", async (e) => {
+      if (e.target.id === "openAddProductBtn") {
+        openAddProductModal();
+        return;
+      }
+      if (e.target.id === "logoutSupplierBtn") {
+        await api("/api/auth/logout", { method: "POST", body: {} });
+        toast("Signed out of Supplier Studio.");
+        await bootstrap();
+        return;
+      }
+
+      const target = e.target.closest("[data-auth-tab], [data-demo-login], [data-sup-view], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
+      if (!target) return;
+
+      if (target.dataset.authTab) {
+        state.authTab = target.dataset.authTab;
+        renderLanding();
+        return;
+      }
+      if (target.dataset.demoLogin) {
+        try {
+          const res = await api("/api/auth/login", {
+            method: "POST",
+            body: { identifier: target.dataset.demoLogin, password: "Demo@123" },
+          });
+          toast(`Welcome back, ${res.user.shop_name || res.user.name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.supView) {
+        state.view = target.dataset.supView;
+        renderWorkspace();
+        return;
+      }
+      if (target.dataset.catFilter) {
+        state.catalogFilter = target.dataset.catFilter;
+        renderWorkspace();
+        return;
+      }
+      if (target.dataset.ordFilter) {
+        state.orderFilter = target.dataset.ordFilter;
+        renderWorkspace();
+        return;
+      }
+      if (target.dataset.editSupProd) {
+        const prod = state.dashboard.products.find((p) => p.id === Number(target.dataset.editSupProd));
+        if (prod) openEditProductModal(prod);
+        return;
+      }
+      if (target.dataset.delSupProd) {
+        try {
+          const res = await api(`/api/supplier/products/${target.dataset.delSupProd}`, { method: "DELETE" });
+          toast(res.archived ? "Product archived (had prior orders)." : "Product deleted.");
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      if (target.dataset.advanceOrderItem) {
+        try {
+          await api(`/api/supplier/orders/${target.dataset.advanceOrderItem}/status`, {
+            method: "PATCH",
+            body: { status: target.dataset.nextStatus },
+          });
+          toast(`Order marked as ${target.dataset.nextStatus}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+
+    document.addEventListener("input", (e) => {
+      if (e.target.id === "supCatalogSearch") {
+        state.catalogQuery = e.target.value;
+        const selStart = e.target.selectionStart;
+        renderWorkspace();
+        const nextInput = $("supCatalogSearch");
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(selStart, selStart);
+        }
+      } else if (e.target.id === "npImageUrl") {
+        const prev = $("npImagePreview");
+        if (prev) prev.src = e.target.value.trim() || "/static/images/saree-banarasi.jpg";
+      }
+    });
+
+    document.addEventListener("change", (e) => {
+      if (e.target.id === "npImageFile" && e.target.files[0]) {
+        const file = e.target.files[0];
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await api("/api/supplier/upload", {
+              method: "POST",
+              body: { filename: file.name, data_url: reader.result },
+            });
+            $("npImageUrl").value = res.url;
+            const prev = $("npImagePreview");
+            if (prev) prev.src = res.url;
+            toast("Image uploaded!");
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+        reader.readAsDataURL(file);
+      }
+    });
+
+    document.addEventListener("submit", async (e) => {
+      if (e.target.id === "supplierLoginForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/login", {
+            method: "POST",
+            body: {
+              identifier: $("supLoginId").value.trim(),
+              password: $("supLoginPassword").value,
+            },
+          });
+          toast(`Welcome back, ${res.user.shop_name || res.user.name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "supplierRegisterForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/register", {
+            method: "POST",
+            body: {
+              name: $("supRegName").value.trim(),
+              phone: $("supRegPhone").value.trim(),
+              email: $("supRegEmail").value.trim(),
+              password: $("supRegPassword").value,
+              role: "supplier",
+              shop_name: $("supRegShop").value.trim(),
+              shop_city: $("supRegCity").value.trim(),
+            },
+          });
+          toast(`Welcome to Supplier Studio, ${res.user.shop_name}!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "activateSupplierForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/auth/become-supplier", {
+            method: "POST",
+            body: {
+              shop_name: $("actShopName").value.trim(),
+              shop_city: $("actShopCity").value.trim(),
+            },
+          });
+          state.user = res.user;
+          toast("Supplier Studio activated!");
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "addProductForm") {
+        e.preventDefault();
+        try {
+          await api("/api/supplier/products", {
+            method: "POST",
+            body: {
+              title: $("npTitle").value.trim(),
+              category_slug: $("npCategory").value,
+              subcategory: $("npSubcategory").value.trim(),
+              price: Number($("npPrice").value),
+              mrp: Number($("npMrp").value),
+              stock: Number($("npStock").value),
+              wrong_defect_discount: Number($("npDefectDisc").value || 0),
+              sizes: $("npSizes").value,
+              colors: $("npColors").value,
+              fabric: $("npFabric").value.trim(),
+              images: [$("npImageUrl").value.trim() || "/static/images/saree-banarasi.jpg"],
+              description: $("npDesc").value.trim(),
+            },
+          });
+          closeModal();
+          toast("Product published to storefront!");
+          state.view = "catalog";
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "editProductForm") {
+        e.preventDefault();
+        const pid = e.target.dataset.prodId;
+        try {
+          await api(`/api/supplier/products/${pid}`, {
+            method: "PATCH",
+            body: {
+              title: $("epTitle").value.trim(),
+              price: Number($("epPrice").value),
+              mrp: Number($("epMrp").value),
+              stock: Number($("epStock").value),
+              is_active: $("epActive").value === "1",
+            },
+          });
+          closeModal();
+          toast("Product updated!");
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+  }
+
+  wireEvents();
+  bootstrap();
+})();
