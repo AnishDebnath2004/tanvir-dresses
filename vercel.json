@@ -20,10 +20,5 @@
       "source": "/((?!api/|static/).*)",
       "destination": "/static/index.html"
     }
-  ],
-  "functions": {
-    "api/**/*.py": {
-      "excludeFiles": "{tests/**,public/**,__pycache__/**,*.db*}"
-    }
-  }
+  ]
 }
