@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -25,9 +26,9 @@ from auth import (
     utc_iso,
     verify_password,
 )
-from db import BASE_DIR, db_session
+from db import BASE_DIR, IS_VERCEL, db_session
 
-UPLOAD_DIR = BASE_DIR / "static" / "uploads"
+UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 

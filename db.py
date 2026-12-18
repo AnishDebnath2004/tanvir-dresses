@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = BASE_DIR / "tanvir_dresses.db"
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+DEFAULT_DB_PATH = (
+    Path(os.environ["TANVIR_DRESSES_DB"])
+    if os.environ.get("TANVIR_DRESSES_DB")
+    else (Path("/tmp/tanvir_dresses.db") if IS_VERCEL else BASE_DIR / "tanvir_dresses.db")
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (

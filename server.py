@@ -6,18 +6,21 @@ import argparse
 import json
 import mimetypes
 import os
+import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
-from api_handlers import ApiError, handle_api_request
-from db import BASE_DIR, DEFAULT_DB_PATH
+from api_handlers import UPLOAD_DIR, ApiError, handle_api_request
+from db import BASE_DIR, DEFAULT_DB_PATH, IS_VERCEL
 from seed_data import seed_database
 
 STATIC_DIR = (BASE_DIR / "static").resolve()
 MAX_BODY_BYTES = 4 * 1024 * 1024
+_SEED_LOCK = threading.Lock()
+_SEEDED_PATHS: set[Path] = set()
 
 # Ensure SVG and modern asset MIME types resolve cleanly on Windows
 mimetypes.add_type("image/svg+xml", ".svg")
@@ -26,8 +29,35 @@ mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 
-def make_handler(db_path: Path):
+def _ensure_seeded(db_path: Path) -> None:
+    """Seed the target database once per process or if its file is missing."""
+    resolved = db_path.resolve()
+    if resolved in _SEEDED_PATHS and resolved.exists():
+        return
+    with _SEED_LOCK:
+        if resolved not in _SEEDED_PATHS or not resolved.exists():
+            seed_database(resolved)
+            _SEEDED_PATHS.add(resolved)
+
+
+def _resolve_request_target(raw_path: str) -> tuple[str, str]:
+    """Resolve effective request path and query string, including Vercel rewrites."""
+    parsed = urlparse(raw_path)
+    req_path = parsed.path
+    query_string = parsed.query
+    if req_path in ("/api/index", "/api/index.py"):
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        rewritten = params.pop("__path", [])
+        if rewritten and rewritten[0]:
+            target = rewritten[0]
+            req_path = target if target.startswith("/") else f"/{target}"
+            query_string = urlencode(params, doseq=True)
+    return req_path, query_string
+
+
+def make_handler(db_path: Path | None = None, *, auto_seed: bool = False):
     """Create a request handler bound to a specific SQLite database path."""
+    target_db = Path(db_path or DEFAULT_DB_PATH).resolve()
 
     class TanvirDressesRequestHandler(BaseHTTPRequestHandler):
         server_version = "TanvirDressesHTTP/1.0"
@@ -54,6 +84,8 @@ def make_handler(db_path: Path):
                 jar[name]["path"] = "/"
                 jar[name]["httponly"] = True
                 jar[name]["samesite"] = "Lax"
+                if IS_VERCEL:
+                    jar[name]["secure"] = True
                 if val == "":
                     jar[name]["max-age"] = 0
                 else:
@@ -76,7 +108,7 @@ def make_handler(db_path: Path):
             self.wfile.write(data)
 
         def _read_json_body(self) -> dict[str, Any]:
-            length_str = self.headers.get("Content-Length", "0")
+            length_str = self.headers.get("Content-Length") or "0"
             try:
                 length = int(length_str)
             except ValueError as exc:
@@ -95,16 +127,18 @@ def make_handler(db_path: Path):
             return parsed
 
         def _dispatch_api(self, method: str) -> None:
-            parsed = urlparse(self.path)
+            req_path, query_string = _resolve_request_target(self.path)
             try:
+                if auto_seed:
+                    _ensure_seeded(target_db)
                 body = self._read_json_body() if method in ("POST", "PATCH", "PUT") else {}
                 status, data, cookies = handle_api_request(
                     method=method,
-                    path=parsed.path,
-                    query_string=parsed.query,
+                    path=req_path,
+                    query_string=query_string,
                     cookie_header=self.headers.get("Cookie"),
                     body=body,
-                    db_path=db_path,
+                    db_path=target_db,
                 )
                 self._send_json(status, data, cookies)
             except ApiError as err:
@@ -113,8 +147,7 @@ def make_handler(db_path: Path):
                 self._send_json(500, {"error": f"Internal server error: {exc}"})
 
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            req_path = parsed.path
+            req_path, _ = _resolve_request_target(self.path)
 
             if req_path.startswith("/api/"):
                 self._dispatch_api("GET")
@@ -122,6 +155,16 @@ def make_handler(db_path: Path):
 
             if req_path == "/" or req_path == "/index.html":
                 self._send_file(STATIC_DIR / "index.html")
+                return
+
+            if req_path.startswith("/static/uploads/"):
+                rel_upload = req_path[len("/static/uploads/"):].lstrip("/")
+                upload_root = UPLOAD_DIR.resolve()
+                target_upload = (upload_root / rel_upload).resolve()
+                if not target_upload.is_relative_to(upload_root):
+                    self._send_json(403, {"error": "Forbidden path."})
+                    return
+                self._send_file(target_upload)
                 return
 
             if req_path.startswith("/static/"):
@@ -137,19 +180,22 @@ def make_handler(db_path: Path):
             self._send_file(STATIC_DIR / "index.html")
 
         def do_POST(self) -> None:
-            if urlparse(self.path).path.startswith("/api/"):
+            req_path, _ = _resolve_request_target(self.path)
+            if req_path.startswith("/api/"):
                 self._dispatch_api("POST")
             else:
                 self._send_json(404, {"error": "Not found."})
 
         def do_PATCH(self) -> None:
-            if urlparse(self.path).path.startswith("/api/"):
+            req_path, _ = _resolve_request_target(self.path)
+            if req_path.startswith("/api/"):
                 self._dispatch_api("PATCH")
             else:
                 self._send_json(404, {"error": "Not found."})
 
         def do_DELETE(self) -> None:
-            if urlparse(self.path).path.startswith("/api/"):
+            req_path, _ = _resolve_request_target(self.path)
+            if req_path.startswith("/api/"):
                 self._dispatch_api("DELETE")
             else:
                 self._send_json(404, {"error": "Not found."})

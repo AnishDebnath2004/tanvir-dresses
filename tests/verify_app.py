@@ -329,6 +329,18 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(buyer_order["order"]["status"], "Delivered")
         self.assertEqual(buyer_order["order"]["payment_status"], "Paid")
 
+    def test_06_vercel_entrypoint_and_rewrite_dispatch(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+        from api.index import handler
+
+        self.assertTrue(issubclass(handler, BaseHTTPRequestHandler))
+
+        client = HttpClient(self.base_url)
+        status, res = client.request("GET", "/api/index?__path=/api/products&category=women-ethnic&sort=price_asc")
+        self.assertEqual(status, 200)
+        self.assertTrue(len(res["products"]) >= 2)
+        self.assertTrue(all(p["category_slug"] == "women-ethnic" for p in res["products"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

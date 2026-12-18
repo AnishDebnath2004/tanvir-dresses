@@ -1,0 +1,15 @@
+"""Vercel Python serverless function entrypoint for TANVIR DRESSES."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from db import DEFAULT_DB_PATH
+from server import make_handler
+
+handler = make_handler(DEFAULT_DB_PATH, auto_seed=True)
