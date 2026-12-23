@@ -72,6 +72,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 def serialize_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     """Return public-safe user dictionary without password_hash."""
+    keys = set(row.keys())
     return {
         "id": row["id"],
         "name": row["name"],
@@ -80,6 +81,7 @@ def serialize_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "role": row["role"],
         "shop_name": row["shop_name"] or "",
         "shop_city": row["shop_city"] or "Surat, Gujarat",
+        "upi_id": (row["upi_id"] if "upi_id" in keys else "") or "",
         "shop_rating": float(row["shop_rating"] or 4.4),
         "shop_followers": int(row["shop_followers"] or 0),
         "created_at": row["created_at"],

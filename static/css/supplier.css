@@ -786,6 +786,44 @@ code {
   border: 1px solid var(--border);
 }
 
+.upi-pill-badge {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  background: var(--green-soft);
+  color: var(--green);
+  word-break: break-all;
+}
+
+.upi-pill-badge.missing {
+  background: #fff5e5;
+  color: #a15c00;
+}
+
+.upi-qr-preview-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 18px;
+  background: #fafafc;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+}
+
+.upi-qr-img {
+  width: 196px;
+  height: 196px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #fff;
+  padding: 6px;
+}
+
 /* Responsive */
 @media (max-width: 1024px) {
   .landing-wrap,

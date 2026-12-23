@@ -33,6 +33,7 @@ from auth import (
     verify_password,
 )
 from db import BASE_DIR, IS_VERCEL, db_session
+from qr import build_upi_uri, qr_svg_data_uri
 
 UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
@@ -330,6 +331,7 @@ COUPONS = {
 ORDER_STATUS_FLOW = ["Placed", "Packed", "Shipped", "Delivered"]
 PINCODE_RE = re.compile(r"^[1-9][0-9]{5}$")
 PHONE_RE = re.compile(r"^[6-9][0-9]{9}$")
+UPI_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@[a-zA-Z0-9]{2,32}$")
 
 
 class ApiError(Exception):
@@ -339,6 +341,72 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _validate_upi_id(raw: Any, *, required: bool = False) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        if required:
+            raise ApiError(400, "Please enter a valid UPI ID (e.g. yourshop@okicici).")
+        return ""
+    if not UPI_ID_RE.match(val):
+        raise ApiError(400, "Enter a valid UPI ID (e.g. name@okicici, shop@oksbi, mobile@ybl).")
+    return val
+
+
+def _build_upi_payment_entries(
+    seller_buckets: list[dict[str, Any]],
+    total_payable: int,
+    *,
+    note: str = "",
+    txn_ref: str = "",
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Build UPI intent URIs and embedded QR SVGs grouped per seller summing to total_payable."""
+    gross_sum = sum(max(0, int(b["gross_amount"])) for b in seller_buckets)
+    if gross_sum <= 0 or total_payable <= 0 or not seller_buckets:
+        return None, []
+
+    remaining = total_payable
+    payments: list[dict[str, Any]] = []
+    for idx, b in enumerate(seller_buckets):
+        if idx == len(seller_buckets) - 1:
+            share = max(1, remaining)
+        else:
+            share = max(1, round(total_payable * int(b["gross_amount"]) / gross_sum))
+            remaining -= share
+        upi_id = str(b.get("upi_id") or "").strip()
+        shop_name = str(b.get("shop_name") or "TANVIR DRESSES").strip()
+        if upi_id:
+            uri = build_upi_uri(
+                upi_id=upi_id,
+                payee_name=shop_name,
+                amount=share,
+                note=note or f"TANVIR DRESSES {txn_ref}".strip(),
+                txn_ref=txn_ref,
+            )
+            payments.append(
+                {
+                    "seller_id": int(b["seller_id"]),
+                    "shop_name": shop_name,
+                    "upi_id": upi_id,
+                    "amount": share,
+                    "available": True,
+                    "upi_uri": uri,
+                    "qr_data_uri": qr_svg_data_uri(uri, scale=5, border=3),
+                }
+            )
+        else:
+            payments.append(
+                {
+                    "seller_id": int(b["seller_id"]),
+                    "shop_name": shop_name,
+                    "upi_id": "",
+                    "amount": share,
+                    "available": False,
+                    "reason": f"{shop_name} has not uploaded a UPI ID yet.",
+                }
+            )
+    return payments[0], payments
 
 
 def _json_loads(raw: str | None, default: Any) -> Any:
@@ -423,6 +491,7 @@ def _serialize_product(
             "shop_city": row["shop_city"] if "shop_city" in row.keys() else "Surat, Gujarat",
             "shop_rating": float(row["shop_rating"]) if "shop_rating" in row.keys() else 4.5,
             "shop_followers": int(row["shop_followers"]) if "shop_followers" in row.keys() else 0,
+            "upi_enabled": bool(row["upi_id"]) if "upi_id" in row.keys() else False,
             "is_following": seller_id in (followed_sellers or set()),
         },
     }
@@ -466,7 +535,8 @@ def _build_cart_summary(
             u.shop_name,
             u.shop_city,
             u.shop_rating,
-            u.shop_followers
+            u.shop_followers,
+            u.upi_id AS seller_upi_id
         FROM cart_items c
         JOIN products p ON p.id = c.product_id
         JOIN users u ON u.id = p.seller_id
@@ -477,6 +547,7 @@ def _build_cart_summary(
     ).fetchall()
 
     items: list[dict[str, Any]] = []
+    seller_buckets: dict[int, dict[str, Any]] = {}
     subtotal_mrp = 0
     selling_total = 0
     return_type_discount = 0
@@ -493,6 +564,9 @@ def _build_cart_summary(
         unit_effective = max(1, price - eff_disc)
         margin = max(0, int(row["resell_margin"] or 0))
         images = _json_loads(row["images_json"], ["/static/images/saree-banarasi.jpg"])
+        line_total = unit_effective * qty
+        seller_id = int(row["seller_id"])
+        shop_name = row["shop_name"] or row["seller_name"]
 
         subtotal_mrp += mrp * qty
         selling_total += price * qty
@@ -500,14 +574,26 @@ def _build_cart_summary(
         resell_margin_total += margin * qty
         total_qty += qty
 
+        bucket = seller_buckets.setdefault(
+            seller_id,
+            {
+                "seller_id": seller_id,
+                "shop_name": shop_name,
+                "upi_id": row["seller_upi_id"] or "",
+                "gross_amount": 0,
+            },
+        )
+        bucket["gross_amount"] += line_total
+
         items.append(
             {
                 "id": int(row["cart_id"]),
                 "product_id": int(row["id"]),
+                "seller_id": seller_id,
                 "code": row["code"],
                 "title": row["title"],
                 "image": images[0],
-                "shop_name": row["shop_name"] or row["seller_name"],
+                "shop_name": shop_name,
                 "size": row["size"],
                 "color": row["color"],
                 "return_type": row["return_type"],
@@ -518,7 +604,7 @@ def _build_cart_summary(
                 "unit_effective_price": unit_effective,
                 "wrong_defect_discount": defect_disc,
                 "resell_margin": margin,
-                "line_total": unit_effective * qty,
+                "line_total": line_total,
                 "customer_line_total": (unit_effective + margin) * qty,
                 "is_active": bool(row["is_active"]),
             }
@@ -548,6 +634,11 @@ def _build_cart_summary(
     delivery_fee = 0
     total_payable = max(0, after_coupon - upi_discount + delivery_fee)
     total_savings = product_discount + return_type_discount + coupon_discount + upi_discount
+    upi_payment, upi_payments = _build_upi_payment_entries(
+        list(seller_buckets.values()),
+        total_payable,
+        note="TANVIR DRESSES Purchase",
+    )
 
     return {
         "items": items,
@@ -565,6 +656,8 @@ def _build_cart_summary(
         "total_payable": total_payable,
         "customer_collect_total": total_payable + resell_margin_total,
         "total_savings": total_savings,
+        "upi_payment": upi_payment,
+        "upi_payments": upi_payments,
         "available_coupons": [
             {"code": k, "label": v["label"], "min_order": v["min_order"]}
             for k, v in COUPONS.items()
@@ -673,9 +766,39 @@ def _owner_sets(conn: sqlite3.Connection, owner_key: str) -> tuple[set[int], set
 
 def _serialize_order(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     items = conn.execute(
-        "SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC",
+        """
+        SELECT oi.*, u.shop_name, u.name AS seller_name, u.upi_id AS seller_upi_id
+        FROM order_items oi
+        LEFT JOIN users u ON u.id = oi.seller_id
+        WHERE oi.order_id = ?
+        ORDER BY oi.id ASC
+        """,
         (row["id"],),
     ).fetchall()
+    seller_buckets: dict[int, dict[str, Any]] = {}
+    for it in items:
+        sid = int(it["seller_id"])
+        bucket = seller_buckets.setdefault(
+            sid,
+            {
+                "seller_id": sid,
+                "shop_name": it["shop_name"] or it["seller_name"] or "TANVIR DRESSES",
+                "upi_id": it["seller_upi_id"] or "",
+                "gross_amount": 0,
+            },
+        )
+        bucket["gross_amount"] += int(it["line_total"])
+
+    upi_payment, upi_payments = (
+        _build_upi_payment_entries(
+            list(seller_buckets.values()),
+            int(row["total_payable"]),
+            note=f"Order {row['order_number']} - TANVIR DRESSES",
+            txn_ref=row["order_number"],
+        )
+        if row["payment_method"] == "UPI"
+        else (None, [])
+    )
     return {
         "id": int(row["id"]),
         "order_number": row["order_number"],
@@ -698,6 +821,8 @@ def _serialize_order(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
         "tracking_steps": _json_loads(row["tracking_steps_json"], []),
         "estimated_delivery": row["estimated_delivery"],
         "created_at": row["created_at"],
+        "upi_payment": upi_payment,
+        "upi_payments": upi_payments,
         "items": [
             {
                 "id": int(it["id"]),
@@ -799,6 +924,7 @@ def handle_api_request(
             role = "supplier" if payload.get("role") == "supplier" else "buyer"
             shop_name = _clean_str(payload.get("shop_name"), "Shop name", required=(role == "supplier"), max_len=80)
             shop_city = _clean_str(payload.get("shop_city") or "Surat, Gujarat", "City", required=False, max_len=80)
+            upi_id = _validate_upi_id(payload.get("upi_id"), required=False) if role == "supplier" else ""
 
             dup = conn.execute(
                 "SELECT id FROM users WHERE lower(email) = ? OR (phone IS NOT NULL AND phone != '' AND phone = ?)",
@@ -809,10 +935,10 @@ def handle_api_request(
 
             cur = conn.execute(
                 """
-                INSERT INTO users (name, email, phone, password_hash, role, shop_name, shop_city, shop_rating, shop_followers, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 4.5, ?, ?)
+                INSERT INTO users (name, email, phone, password_hash, role, shop_name, shop_city, upi_id, shop_rating, shop_followers, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 4.5, ?, ?)
                 """,
-                (name, email, phone or None, hash_password(password), role, shop_name, shop_city, 12 if role == "supplier" else 0, utc_iso()),
+                (name, email, phone or None, hash_password(password), role, shop_name, shop_city, upi_id, 12 if role == "supplier" else 0, utc_iso()),
             )
             new_user_id = int(cur.lastrowid)
             merge_guest_data(conn, owner_key, new_user_id)
@@ -860,9 +986,10 @@ def handle_api_request(
                 raise ApiError(401, "Please sign in first to activate your Supplier Hub.")
             shop_name = _clean_str(payload.get("shop_name"), "Shop name", max_len=80)
             shop_city = _clean_str(payload.get("shop_city") or "Surat, Gujarat", "City", max_len=80)
+            upi_id = _validate_upi_id(payload.get("upi_id"), required=False)
             conn.execute(
-                "UPDATE users SET role = 'supplier', shop_name = ?, shop_city = ? WHERE id = ?",
-                (shop_name, shop_city, user["id"]),
+                "UPDATE users SET role = 'supplier', shop_name = ?, shop_city = ?, upi_id = COALESCE(NULLIF(?, ''), upi_id) WHERE id = ?",
+                (shop_name, shop_city, upi_id, user["id"]),
             )
             updated = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone())
             return 200, {"user": updated, "message": "Supplier Hub activated!"}, cookies_out
@@ -1004,7 +1131,7 @@ def handle_api_request(
             pid = int(prod_detail_match.group(1))
             row = conn.execute(
                 """
-                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
+                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers, u.upi_id
                 FROM products p
                 JOIN users u ON u.id = p.seller_id
                 WHERE p.id = ?
@@ -1479,12 +1606,18 @@ def handle_api_request(
             extra_margin = _require_int(payload.get("extra_resell_margin", 0), "extra_resell_margin", minimum=0, maximum=10000)
             total_margin = cart_summary["resell_margin_total"] + extra_margin
 
+            if pay_method == "UPI":
+                missing_sellers = [p["shop_name"] for p in cart_summary.get("upi_payments", []) if not p.get("available")]
+                if missing_sellers or not cart_summary.get("upi_payment"):
+                    names = ", ".join(missing_sellers) or "Seller"
+                    raise ApiError(400, f"Online UPI is unavailable until {names} sets a UPI ID in Supplier Studio. Please select COD or Card.")
+
             order_num = f"TD-{100000 + secrets.randbelow(900000)}"
             now_iso = utc_iso()
             pin_first = shipping_addr["pincode"][0]
             _, eta_days = PINCODE_REGIONS.get(pin_first, ("India", 4))
             est_date = (datetime.now(timezone.utc) + timedelta(days=eta_days)).strftime("%a, %d %b %Y")
-            payment_status = "Pending COD" if pay_method == "COD" else "Paid"
+            payment_status = "Pending UPI" if pay_method == "UPI" else ("Pending COD" if pay_method == "COD" else "Paid")
 
             tracking_steps = [
                 {"step": "Placed", "time": now_iso, "note": "Order placed & confirmed"},
@@ -1596,6 +1729,24 @@ def handle_api_request(
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             return 200, {"order": _serialize_order(conn, updated)}, cookies_out
 
+        order_confirm_match = re.fullmatch(r"/api/orders/(\d+)/confirm-payment", path)
+        if method == "POST" and order_confirm_match:
+            oid = int(order_confirm_match.group(1))
+            row = conn.execute("SELECT * FROM orders WHERE id = ? AND owner_key = ?", (oid, owner_key)).fetchone()
+            if not row:
+                raise ApiError(404, "Order not found.")
+            if row["status"] == "Cancelled":
+                raise ApiError(400, "Cancelled order cannot be paid.")
+            tracking = _json_loads(row["tracking_steps_json"], [])
+            if row["payment_status"] != "Paid":
+                tracking.append({"step": row["status"], "time": utc_iso(), "note": "UPI payment confirmed by customer"})
+            conn.execute(
+                "UPDATE orders SET payment_status = 'Paid', tracking_steps_json = ? WHERE id = ?",
+                (json.dumps(tracking), oid),
+            )
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            return 200, {"order": _serialize_order(conn, updated)}, cookies_out
+
         # ------------------------------------------------------------------
         # Supplier Hub
         # ------------------------------------------------------------------
@@ -1659,6 +1810,22 @@ def handle_api_request(
                     1 for it in seller_orders if it["item_status"] in ("Placed", "Packed", "Shipped")
                 )
 
+                upi_preview_qr = None
+                if user.get("upi_id"):
+                    s_name = user["shop_name"] or user["name"]
+                    sample_uri = build_upi_uri(
+                        upi_id=user["upi_id"],
+                        payee_name=s_name,
+                        amount=200,
+                        note=f"Sample payment to {s_name}",
+                    )
+                    upi_preview_qr = {
+                        "upi_id": user["upi_id"],
+                        "amount": 200,
+                        "upi_uri": sample_uri,
+                        "qr_data_uri": qr_svg_data_uri(sample_uri, scale=5, border=3),
+                    }
+
                 return (
                     200,
                     {
@@ -1670,11 +1837,38 @@ def handle_api_request(
                             "shop_rating": user["shop_rating"],
                             "shop_followers": user["shop_followers"],
                         },
+                        "seller": user,
+                        "upi_preview_qr": upi_preview_qr,
                         "products": products,
                         "orders": seller_orders,
                     },
                     cookies_out,
                 )
+
+            if method == "PATCH" and path == "/api/supplier/profile":
+                upi_id = _validate_upi_id(payload.get("upi_id"), required=False)
+                shop_name = _clean_str(payload.get("shop_name", user["shop_name"] or user["name"]), "Shop name", max_len=80)
+                shop_city = _clean_str(payload.get("shop_city", user["shop_city"] or "Surat, Gujarat"), "City", max_len=80)
+                conn.execute(
+                    "UPDATE users SET upi_id = ?, shop_name = ?, shop_city = ? WHERE id = ?",
+                    (upi_id, shop_name, shop_city, user["id"]),
+                )
+                updated_user = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone())
+                preview_qr = None
+                if upi_id:
+                    sample_uri = build_upi_uri(
+                        upi_id=upi_id,
+                        payee_name=shop_name,
+                        amount=200,
+                        note=f"Sample payment to {shop_name}",
+                    )
+                    preview_qr = {
+                        "upi_id": upi_id,
+                        "amount": 200,
+                        "upi_uri": sample_uri,
+                        "qr_data_uri": qr_svg_data_uri(sample_uri, scale=5, border=3),
+                    }
+                return 200, {"user": updated_user, "preview_qr": preview_qr}, cookies_out
 
             if method == "POST" and path == "/api/supplier/upload":
                 filename = str(payload.get("filename") or "upload.png")

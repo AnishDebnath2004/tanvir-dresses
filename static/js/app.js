@@ -7,6 +7,7 @@
     products: [],
     totalProducts: 0,
     cart: null,
+    orders: [],
     wishlistIds: new Set(),
     followedSellerIds: new Set(),
     couponCode: "",
@@ -977,7 +978,7 @@
               <label class="return-option-card ${state.checkoutPayment === "UPI" ? "active" : ""}">
                 <input type="radio" name="payMethod" value="UPI" ${state.checkoutPayment === "UPI" ? "checked" : ""} />
                 <strong>UPI (GPay / PhonePe / Paytm)</strong>
-                <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;">Extra Instant Discount!</span>
+                <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;">Scan QR · Extra Discount!</span>
               </label>
               <label class="return-option-card ${state.checkoutPayment === "COD" ? "active" : ""}">
                 <input type="radio" name="payMethod" value="COD" ${state.checkoutPayment === "COD" ? "checked" : ""} />
@@ -988,26 +989,112 @@
                 <strong>Credit / Debit Card</strong>
               </label>
             </div>
+            <div id="checkoutUpiBox" class="${state.checkoutPayment === "UPI" ? "" : "hidden"}">${renderCheckoutUpiHtml(c)}</div>
           </div>
 
-          <div class="detail-card" style="padding:14px; background:#fafafc;">
-            <div class="price-breakdown" style="margin-bottom:0;">
-              <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(c.selling_total - c.return_type_discount)}</span></div>
-              ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
-              ${c.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Instant Discount</span><span>−${inr(c.upi_discount)}</span></div>` : ""}
-              <div class="price-breakdown-row"><span>Delivery</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
-              <div class="price-breakdown-row" style="font-weight:800; font-size:1.1rem; border-top:1px solid var(--border); padding-top:6px;">
-                <span>Total Payable</span><span id="checkoutPayableAmount">${inr(c.total_payable)}</span>
-              </div>
-            </div>
+          <div class="detail-card" style="padding:14px; background:#fafafc;" id="checkoutPriceBreakdown">
+            ${renderCheckoutBreakdownHtml(c)}
           </div>
 
-          <button type="button" class="btn btn-primary btn-lg" id="placeOrderBtn">Place Order · ${inr(c.total_payable)}</button>
+          <button type="button" class="btn btn-primary btn-lg" id="placeOrderBtn">${
+            state.checkoutPayment === "UPI" ? `Proceed to Pay · ${inr(c.total_payable)}` : `Place Order · ${inr(c.total_payable)}`
+          }</button>
         </div>
       `;
     };
 
     openModal("Checkout & Payment", renderBody(addresses));
+  }
+
+  function renderCheckoutBreakdownHtml(c) {
+    return `
+      <div class="price-breakdown" style="margin-bottom:0;">
+        <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(c.selling_total - c.return_type_discount)}</span></div>
+        ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
+        ${c.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Instant Discount</span><span>−${inr(c.upi_discount)}</span></div>` : ""}
+        <div class="price-breakdown-row"><span>Delivery</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
+        <div class="price-breakdown-row" style="font-weight:800; font-size:1.1rem; border-top:1px solid var(--border); padding-top:6px;">
+          <span>Total Payable</span><span id="checkoutPayableAmount">${inr(c.total_payable)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCheckoutUpiHtml(c) {
+    const list = (c && Array.isArray(c.upi_payments) ? c.upi_payments : []);
+    if (!list.length) return "";
+    return `
+      <div class="upi-qr-box">
+        ${list
+          .map((p) =>
+            p.available
+              ? `
+            <div class="upi-qr-card">
+              <img src="${esc(p.qr_data_uri)}" alt="UPI QR for ${esc(p.shop_name)}" class="upi-qr-img" />
+              <div style="flex:1; min-width:180px;">
+                <div style="font-weight:700; margin-bottom:4px;">Scan &amp; Pay ${inr(p.amount)}</div>
+                <div class="muted-text">Seller: <strong>${esc(p.shop_name)}</strong></div>
+                <div class="muted-text" style="margin:4px 0 8px;">UPI ID: <code>${esc(p.upi_id)}</code> <button type="button" class="btn-link" style="font-size:0.8rem;" data-copy-upi="${esc(p.upi_id)}">Copy</button></div>
+                <div class="muted-text" style="font-size:0.8rem;">Amount <strong>${inr(p.amount)}</strong> is pre-attached in this QR. Click below to place order &amp; confirm payment.</div>
+              </div>
+            </div>`
+              : `<div class="muted-text" style="color:var(--red);">${esc(p.reason)}</div>`
+          )
+          .join("")}
+      </div>
+    `;
+  }
+
+  function openUpiPaymentModal(order) {
+    const list = Array.isArray(order.upi_payments) && order.upi_payments.length
+      ? order.upi_payments
+      : order.upi_payment
+        ? [order.upi_payment]
+        : [];
+    const available = list.filter((p) => p && p.available);
+    openModal(
+      "Scan & Pay Online (UPI)",
+      `
+      <div style="text-align:center; padding:8px 4px;">
+        <p class="muted-text" style="margin-bottom:12px;">Order <code>${esc(order.order_number)}</code> created · Total Payable: <strong style="color:var(--brand-dark);">${inr(order.total_payable)}</strong></p>
+        ${
+          available.length
+            ? available
+                .map(
+                  (p) => `
+              <div class="detail-card" style="background:#fff9f5; margin-bottom:14px;">
+                <img src="${esc(p.qr_data_uri)}" alt="UPI QR Code" class="upi-qr-modal-img" />
+                <div style="margin-top:10px; font-weight:800; font-size:1.15rem; color:var(--brand-dark);">Pay ${inr(p.amount)}</div>
+                <div class="muted-text" style="margin-top:4px;">To <strong>${esc(p.shop_name)}</strong></div>
+                <div style="margin:6px 0 12px;">UPI ID: <code>${esc(p.upi_id)}</code> <button type="button" class="btn btn-sm btn-secondary" data-copy-upi="${esc(p.upi_id)}">Copy UPI ID</button></div>
+                <a href="${esc(p.upi_uri)}" class="btn btn-outline btn-sm">📲 Open UPI App</a>
+              </div>`
+                )
+                .join("")
+            : `<p class="muted-text" style="color:var(--red);">Seller UPI ID unavailable for this order.</p>`
+        }
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:10px;">
+          <button type="button" class="btn btn-primary" id="confirmUpiPaidBtn">✔ I Have Paid — Confirm &amp; Track</button>
+          <button type="button" class="btn btn-secondary" id="deferUpiPaidBtn">View Orders</button>
+        </div>
+      </div>
+    `
+    );
+
+    $("confirmUpiPaidBtn")?.addEventListener("click", async () => {
+      try {
+        await api(`/api/orders/${order.id}/confirm-payment`, { method: "POST", body: {} });
+        closeModal();
+        toast("UPI payment confirmed!");
+        navigateTo("#orders");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("deferUpiPaidBtn")?.addEventListener("click", () => {
+      closeModal();
+      navigateTo("#orders");
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1037,6 +1124,7 @@
     const data = await api("/api/orders");
     const list = $("ordersList");
     const orders = data.orders || [];
+    state.orders = orders;
     if (!orders.length) {
       list.innerHTML = `
         <div class="empty-state">
@@ -1097,6 +1185,11 @@
             <div class="muted-text">Deliver to: <strong>${esc(o.customer_name)}</strong> (${esc(o.shipping_address.city || "")} ${esc(o.shipping_address.pincode || "")}) · Est: ${esc(o.estimated_delivery)}</div>
             <div style="display:flex; align-items:center; gap:12px;">
               <strong>Total Paid: ${inr(o.total_payable)}</strong>
+              ${
+                o.payment_method === "UPI" && o.payment_status !== "Paid" && o.status !== "Cancelled" && o.upi_payment?.available
+                  ? `<button type="button" class="btn btn-sm btn-primary" data-pay-order="${o.id}">📲 Pay via UPI QR</button>`
+                  : ""
+              }
               ${canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" data-cancel-order="${o.id}">Cancel Order</button>` : ""}
             </div>
           </div>
@@ -1234,7 +1327,7 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-auth-tab], [data-demo-login]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-pay-order], [data-copy-upi], [data-auth-tab], [data-demo-login]");
 
       // Simple ID-targeted actions
       const btnId = e.target.id;
@@ -1566,6 +1659,17 @@
         }
         return;
       }
+      if (target.dataset.copyUpi) {
+        navigator.clipboard?.writeText(target.dataset.copyUpi).catch(() => {});
+        toast("UPI ID copied!");
+        return;
+      }
+      if (target.dataset.payOrder) {
+        const oid = Number(target.dataset.payOrder);
+        const ord = (state.orders || []).find((o) => o.id === oid);
+        if (ord) openUpiPaymentModal(ord);
+        return;
+      }
       if (target.dataset.cancelOrder) {
         try {
           await api(`/api/orders/${target.dataset.cancelOrder}/cancel`, { method: "POST", body: {} });
@@ -1618,10 +1722,21 @@
           radio.closest(".return-option-card").classList.toggle("active", radio.checked);
         });
         await refreshCart(state.checkoutPayment);
-        const amtEl = $("checkoutPayableAmount");
-        if (amtEl && state.cart) {
-          amtEl.textContent = inr(state.cart.total_payable);
-          $("placeOrderBtn").textContent = `Place Order · ${inr(state.cart.total_payable)}`;
+        if (state.cart) {
+          const bdEl = $("checkoutPriceBreakdown");
+          if (bdEl) bdEl.innerHTML = renderCheckoutBreakdownHtml(state.cart);
+          const upiBox = $("checkoutUpiBox");
+          if (upiBox) {
+            upiBox.classList.toggle("hidden", state.checkoutPayment !== "UPI");
+            upiBox.innerHTML = state.checkoutPayment === "UPI" ? renderCheckoutUpiHtml(state.cart) : "";
+          }
+          const btn = $("placeOrderBtn");
+          if (btn) {
+            btn.textContent =
+              state.checkoutPayment === "UPI"
+                ? `Proceed to Pay · ${inr(state.cart.total_payable)}`
+                : `Place Order · ${inr(state.cart.total_payable)}`;
+          }
         }
       }
     });
@@ -1888,6 +2003,11 @@
       state.couponCode = "";
       await refreshCart();
       await loadProducts();
+
+      if (order.payment_method === "UPI" && order.upi_payment?.available) {
+        openUpiPaymentModal(order);
+        return;
+      }
 
       openModal(
         "Order Confirmed!",

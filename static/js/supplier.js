@@ -143,13 +143,19 @@
                 <h2>Activate Your Seller Shop</h2>
                 <p class="muted-text" style="margin-bottom:16px;">Signed in as <strong>${esc(state.user.name)}</strong> (${esc(state.user.email)}). Upgrade this account to start selling at 0% commission.</p>
                 <form id="activateSupplierForm" class="form-grid">
-                  <div>
-                    <label class="field-label">Shop / Brand Name</label>
-                    <input class="field-input" id="actShopName" placeholder="e.g. Kashi Silk House" required />
+                  <div class="form-grid-2">
+                    <div>
+                      <label class="field-label">Shop / Brand Name</label>
+                      <input class="field-input" id="actShopName" placeholder="e.g. Kashi Silk House" required />
+                    </div>
+                    <div>
+                      <label class="field-label">City &amp; State</label>
+                      <input class="field-input" id="actShopCity" value="Surat, Gujarat" required />
+                    </div>
                   </div>
                   <div>
-                    <label class="field-label">City &amp; State</label>
-                    <input class="field-input" id="actShopCity" value="Surat, Gujarat" required />
+                    <label class="field-label">Seller UPI ID (for Online QR Payments)</label>
+                    <input class="field-input" id="actUpiId" placeholder="e.g. yourshop@okicici" />
                   </div>
                   <button type="submit" class="btn btn-primary btn-lg">Launch Supplier Studio</button>
                   <button type="button" class="btn btn-secondary" id="logoutSupplierBtn">Sign Out &amp; Switch Account</button>
@@ -215,6 +221,10 @@
                       <input type="password" class="field-input" id="supRegPassword" minlength="6" required />
                     </div>
                   </div>
+                  <div>
+                    <label class="field-label">Seller UPI ID (Optional — needed for buyer UPI QR)</label>
+                    <input type="text" class="field-input" id="supRegUpi" placeholder="e.g. vastra@okicici" />
+                  </div>
                   <button type="submit" class="btn btn-primary btn-lg">Create Supplier Account</button>
                 </form>
               `
@@ -231,10 +241,12 @@
     const dash = state.dashboard;
     const stats = dash.stats;
     const view = state.view;
+    const upiId = (dash.seller && dash.seller.upi_id) || state.user.upi_id || "";
     const viewMeta = {
       overview: { title: "Seller Overview", sub: "Monitor revenue, catalog stock, and pending dispatches." },
       catalog: { title: "Catalog Manager", sub: "Add new dresses, upload photos, update stock, or pause listings." },
       orders: { title: "Orders & Fulfillment", sub: "Advance customer orders from Placed through Delivered." },
+      payments: { title: "UPI & Payouts", sub: "Upload your Seller UPI ID to generate automatic payment QR codes for buyers." },
     }[view];
 
     $("supplierRoot").innerHTML = `
@@ -248,6 +260,7 @@
           <div class="shop-profile-card">
             <strong>🏪 ${esc(state.user.shop_name || state.user.name)}</strong>
             <div class="shop-profile-meta">${esc(state.user.shop_city)} · ${stats.shop_rating} ★ · ${stats.shop_followers} Followers</div>
+            <div class="upi-pill-badge ${upiId ? "" : "missing"}">${upiId ? `✔ UPI: ${esc(upiId)}` : "⚠ Upload UPI ID"}</div>
           </div>
 
           <nav class="sidebar-nav" aria-label="Supplier Navigation">
@@ -261,6 +274,9 @@
             <button type="button" class="nav-item-btn ${view === "orders" ? "active" : ""}" data-sup-view="orders">
               <span>📦 Orders</span>
               <span class="nav-count">${stats.pending_orders}</span>
+            </button>
+            <button type="button" class="nav-item-btn ${view === "payments" ? "active" : ""}" data-sup-view="payments">
+              <span>💳 UPI Settings</span>
             </button>
           </nav>
 
@@ -277,14 +293,72 @@
               <p class="muted-text">${viewMeta.sub}</p>
             </div>
             <div style="display:flex; gap:10px; align-items:center;">
+              <button type="button" class="btn btn-secondary" data-sup-view="payments">${upiId ? "💳 Edit UPI ID" : "💳 Upload UPI ID"}</button>
               <button type="button" class="btn btn-primary" id="openAddProductBtn">+ Add New Product</button>
             </div>
           </header>
 
           <main class="studio-content">
-            ${view === "overview" ? renderOverviewView(dash) : view === "catalog" ? renderCatalogView(dash) : renderOrdersView(dash)}
+            ${view === "overview" ? renderOverviewView(dash) : view === "catalog" ? renderCatalogView(dash) : view === "payments" ? renderPaymentsView(dash) : renderOrdersView(dash)}
           </main>
         </div>
+      </div>
+    `;
+  }
+
+  function renderPaymentsView(dash) {
+    const seller = dash.seller || state.user;
+    const upiId = seller.upi_id || "";
+    const preview = dash.upi_preview_qr;
+
+    return `
+      <div class="overview-grid">
+        <section class="panel-card">
+          <div class="panel-head">
+            <h3>Seller UPI Payment Details</h3>
+          </div>
+          <p class="muted-text" style="margin-bottom:14px;">
+            Enter the UPI ID where buyers should pay when shopping your items online. Whenever a buyer picks <strong>UPI</strong> at checkout, TANVIR DRESSES generates a QR code locked to this UPI ID and their exact payable amount.
+          </p>
+          <form id="supplierProfileForm" class="form-grid">
+            <div>
+              <label class="field-label">Seller UPI ID *</label>
+              <input type="text" class="field-input" id="profUpiId" value="${esc(upiId)}" placeholder="e.g. yourshop@okicici or 9876543210@ybl" />
+            </div>
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">Shop Display Name (shown in UPI app)</label>
+                <input type="text" class="field-input" id="profShopName" value="${esc(seller.shop_name || seller.name)}" required />
+              </div>
+              <div>
+                <label class="field-label">City &amp; State</label>
+                <input type="text" class="field-input" id="profShopCity" value="${esc(seller.shop_city || "Surat, Gujarat")}" required />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Save UPI ID &amp; Update QR Preview</button>
+          </form>
+        </section>
+
+        <section class="panel-card">
+          <div class="panel-head">
+            <h3>Sample ₹200 Checkout QR Preview</h3>
+          </div>
+          <div class="upi-qr-preview-box">
+            ${
+              preview
+                ? `
+                  <img src="${esc(preview.qr_data_uri)}" alt="Sample ₹200 UPI QR" class="upi-qr-img" />
+                  <div><strong>Pay ${inr(preview.amount)}</strong> to <code>${esc(preview.upi_id)}</code></div>
+                  <div class="muted-text" style="font-size:0.84rem;">Attached URI encodes your UPI ID and amount automatically for GPay, PhonePe, Paytm, and BHIM.</div>
+                `
+                : `
+                  <div style="font-size:2rem;">📲</div>
+                  <strong>No UPI ID Uploaded Yet</strong>
+                  <div class="muted-text" style="font-size:0.86rem;">Save your UPI ID on the left to generate your scannable ₹200 payment QR preview.</div>
+                `
+            }
+          </div>
+        </section>
       </div>
     `;
   }
@@ -725,6 +799,7 @@
               role: "supplier",
               shop_name: $("supRegShop").value.trim(),
               shop_city: $("supRegCity").value.trim(),
+              upi_id: $("supRegUpi").value.trim(),
             },
           });
           toast(`Welcome to Supplier Studio, ${res.user.shop_name}!`);
@@ -742,11 +817,33 @@
             body: {
               shop_name: $("actShopName").value.trim(),
               shop_city: $("actShopCity").value.trim(),
+              upi_id: $("actUpiId").value.trim(),
             },
           });
           state.user = res.user;
           toast("Supplier Studio activated!");
           await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "supplierProfileForm") {
+        e.preventDefault();
+        try {
+          const res = await api("/api/supplier/profile", {
+            method: "PATCH",
+            body: {
+              upi_id: $("profUpiId").value.trim(),
+              shop_name: $("profShopName").value.trim(),
+              shop_city: $("profShopCity").value.trim(),
+            },
+          });
+          state.user = res.user;
+          state.dashboard.seller = res.user;
+          state.dashboard.upi_preview_qr = res.preview_qr;
+          toast(res.user.upi_id ? `Saved UPI ID: ${res.user.upi_id}` : "Seller profile updated.");
+          renderWorkspace();
         } catch (err) {
           toast(err.message, "error");
         }

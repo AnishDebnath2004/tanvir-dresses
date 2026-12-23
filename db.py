@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'buyer',
     shop_name TEXT DEFAULT '',
     shop_city TEXT DEFAULT 'Surat, Gujarat',
+    upi_id TEXT DEFAULT '',
     shop_rating REAL NOT NULL DEFAULT 4.4,
     shop_followers INTEGER NOT NULL DEFAULT 150,
     created_at TEXT NOT NULL
@@ -223,3 +224,6 @@ def init_db(db_path: str | Path | None = None) -> None:
     with db_session(target) as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(SCHEMA_SQL)
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "upi_id" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN upi_id TEXT DEFAULT ''")

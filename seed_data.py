@@ -254,20 +254,20 @@ def seed_database(db_path: str | Path | None = None) -> None:
             return
 
         users_to_seed = [
-            ("Ananya Sharma", "buyer@tanvirdresses.demo", "9876543210", "buyer", "", "Bengaluru, Karnataka", 4.4, 0),
-            ("Meera Patel", "supplier@tanvirdresses.demo", "9825011223", "supplier", "Radha Silk Looms", "Surat, Gujarat", 4.6, 1840),
-            ("Arjun Nair", "urban@tanvirdresses.demo", "9845099887", "supplier", "UrbanThread Studio", "Bengaluru, Karnataka", 4.4, 920),
-            ("Kavita Rathore", "craft@tanvirdresses.demo", "9829044556", "supplier", "Kala & Craft Retail", "Jaipur, Rajasthan", 4.5, 1310),
+            ("Ananya Sharma", "buyer@tanvirdresses.demo", "9876543210", "buyer", "", "Bengaluru, Karnataka", "", 4.4, 0),
+            ("Meera Patel", "supplier@tanvirdresses.demo", "9825011223", "supplier", "Radha Silk Looms", "Surat, Gujarat", "radhasilk@okicici", 4.6, 1840),
+            ("Arjun Nair", "urban@tanvirdresses.demo", "9845099887", "supplier", "UrbanThread Studio", "Bengaluru, Karnataka", "urbanthread@okhdfcbank", 4.4, 920),
+            ("Kavita Rathore", "craft@tanvirdresses.demo", "9829044556", "supplier", "Kala & Craft Retail", "Jaipur, Rajasthan", "kalacraft@oksbi", 4.5, 1310),
         ]
 
-        for name, email, phone, role, shop_name, shop_city, shop_rating, shop_followers in users_to_seed:
+        for name, email, phone, role, shop_name, shop_city, upi_id, shop_rating, shop_followers in users_to_seed:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO users
-                    (name, email, phone, password_hash, role, shop_name, shop_city, shop_rating, shop_followers, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (name, email, phone, password_hash, role, shop_name, shop_city, upi_id, shop_rating, shop_followers, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, email, phone, pw_hash, role, shop_name, shop_city, shop_rating, shop_followers, now),
+                (name, email, phone, pw_hash, role, shop_name, shop_city, upi_id, shop_rating, shop_followers, now),
             )
 
         user_rows = conn.execute("SELECT id, email FROM users").fetchall()

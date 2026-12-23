@@ -525,6 +525,140 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
                 self.assertEqual(cart_a_after["item_count"], 0)
                 self.assertEqual(cart_a_after["items"], [])
 
+    def test_08_seller_upi_upload_and_buyer_upi_qr(self) -> None:
+        import qr
+
+        # Verify ISO 18004 Level M format BCH & Golay bits, finder/timing structure, and SVG generation
+        expected_fmt = (0x5412, 0x5125, 0x5E7C, 0x5B4B, 0x45F9, 0x40CE, 0x4F97, 0x4AA0)
+        self.assertEqual(tuple(qr._format_bch_bits(m) for m in range(8)), expected_fmt)
+        self.assertEqual(qr._version_golay_bits(7), 0x07C94)
+
+        sample_mat = qr.qr_matrix("upi://pay?pa=test@oksbi&pn=Shop&am=200.00&cu=INR")
+        sz = len(sample_mat)
+        self.assertGreaterEqual(sz, 25)
+        self.assertTrue(sample_mat[sz - 8][8])  # Dark module
+        # Check Version 7+ (140+ bytes) exercises alignment grid & Golay version blocks cleanly
+        long_mat = qr.qr_matrix("upi://pay?pa=verylongsellername@okicici&pn=Tanvir%20Dresses%20Boutique%20Collection&am=200.00&cu=INR&tn=Order%20TD-123456%20Direct%20Payment&tr=TD-123456")
+        self.assertGreaterEqual(len(long_mat), 45)
+
+        # Seller registers without UPI, uploads invalid -> 400, then valid UPI ID
+        seller = HttpClient(self.base_url)
+        st, reg = seller.request(
+            "POST",
+            "/api/auth/register",
+            {
+                "name": "Zoya Textiles",
+                "email": "zoya.shop@tanvirdresses.demo",
+                "phone": "9812345678",
+                "password": "TestPassword123",
+                "role": "supplier",
+                "shop_name": "Zoya Ethnic House",
+                "shop_city": "Kolkata, West Bengal",
+            },
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(reg["user"]["upi_id"], "")
+
+        # Seller lists a Rs.200 dress
+        st, created = seller.request(
+            "POST",
+            "/api/supplier/products",
+            {
+                "title": "Daily Cotton Printed Top",
+                "category_slug": "women-western",
+                "subcategory": "Tops & Tees",
+                "description": "Soft breathable everyday printed cotton top.",
+                "price": 200,
+                "mrp": 399,
+                "wrong_defect_discount": 0,
+                "stock": 20,
+                "sizes": ["S", "M", "L"],
+                "colors": ["Ivory Pink"],
+            },
+        )
+        self.assertEqual(st, 201)
+        prod_id = created["product"]["id"]
+
+        # Buyer tries UPI order before seller sets UPI ID -> cleanly rejected
+        buyer = HttpClient(self.base_url)
+        st, _ = buyer.request("POST", "/api/cart", {"product_id": prod_id, "quantity": 1})
+        self.assertEqual(st, 201)
+        st, err_ord = buyer.request(
+            "POST",
+            "/api/orders",
+            {
+                "payment_method": "UPI",
+                "address": {
+                    "full_name": "Asha Roy",
+                    "phone": "9811122233",
+                    "house": "14 Lake Road",
+                    "street": "Ballygunge",
+                    "pincode": "700029",
+                    "city": "Kolkata",
+                    "state": "West Bengal",
+                },
+            },
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("UPI ID", err_ord["error"])
+
+        # Seller validates and uploads UPI ID via /api/supplier/profile
+        st, bad_upi = seller.request("PATCH", "/api/supplier/profile", {"upi_id": "invalid-upi"})
+        self.assertEqual(st, 400)
+
+        st, prof = seller.request("PATCH", "/api/supplier/profile", {"upi_id": "zoyaboutique@oksbi"})
+        self.assertEqual(st, 200)
+        self.assertEqual(prof["user"]["upi_id"], "zoyaboutique@oksbi")
+        self.assertEqual(prof["preview_qr"]["amount"], 200)
+        self.assertIn("pa=zoyaboutique@oksbi", prof["preview_qr"]["upi_uri"])
+        self.assertIn("am=200.00", prof["preview_qr"]["upi_uri"])
+
+        st, dash = seller.request("GET", "/api/supplier/dashboard")
+        self.assertEqual(st, 200)
+        self.assertEqual(dash["seller"]["upi_id"], "zoyaboutique@oksbi")
+        self.assertTrue(dash["upi_preview_qr"]["qr_data_uri"].startswith("data:image/svg+xml;base64,"))
+
+        # Buyer refreshes UPI cart & sees QR locked to seller UPI ID + exact payable amount
+        st, upi_cart = buyer.request("GET", "/api/cart?payment_method=UPI")
+        self.assertEqual(st, 200)
+        self.assertTrue(upi_cart["upi_payment"]["available"])
+        self.assertEqual(upi_cart["upi_payment"]["upi_id"], "zoyaboutique@oksbi")
+        self.assertEqual(upi_cart["upi_payment"]["amount"], upi_cart["total_payable"])
+        expected_am = f"am={upi_cart['total_payable']:.2f}"
+        self.assertIn("pa=zoyaboutique@oksbi", upi_cart["upi_payment"]["upi_uri"])
+        self.assertIn(expected_am, upi_cart["upi_payment"]["upi_uri"])
+        self.assertIn("cu=INR", upi_cart["upi_payment"]["upi_uri"])
+        svg_raw = base64.b64decode(upi_cart["upi_payment"]["qr_data_uri"].split(",", 1)[1]).decode("utf-8")
+        self.assertIn("<svg", svg_raw)
+
+        # Buyer places UPI order -> Pending UPI with Order-tagged QR, then confirms payment
+        st, placed = buyer.request(
+            "POST",
+            "/api/orders",
+            {
+                "payment_method": "UPI",
+                "address": {
+                    "full_name": "Asha Roy",
+                    "phone": "9811122233",
+                    "house": "14 Lake Road",
+                    "street": "Ballygunge",
+                    "pincode": "700029",
+                    "city": "Kolkata",
+                    "state": "West Bengal",
+                },
+            },
+        )
+        self.assertEqual(st, 201)
+        order = placed["order"]
+        self.assertEqual(order["payment_status"], "Pending UPI")
+        self.assertEqual(order["upi_payment"]["upi_id"], "zoyaboutique@oksbi")
+        self.assertIn(order["order_number"], order["upi_payment"]["upi_uri"])
+        self.assertIn(expected_am, order["upi_payment"]["upi_uri"])
+
+        st, confirmed = buyer.request("POST", f"/api/orders/{order['id']}/confirm-payment", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(confirmed["order"]["payment_status"], "Paid")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
