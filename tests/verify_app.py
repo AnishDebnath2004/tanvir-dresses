@@ -12,6 +12,9 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
+
+import api_handlers
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -137,8 +140,88 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(pin_ok["serviceable"])
         self.assertTrue(pin_ok["cod_available"])
+        self.assertIn("Bengaluru", pin_ok["region"])
+        self.assertEqual(pin_ok["state"], "Karnataka")
+
+        # Verify regional PINs never display another city's address (e.g. Kolkata/Guwahati for 7xxxxx)
+        status, odisha_pin = client.request("GET", "/api/pincode/751001")
+        self.assertEqual(status, 200)
+        self.assertEqual(odisha_pin["state"], "Odisha")
+        self.assertNotIn("Kolkata", odisha_pin["region"])
+        self.assertNotIn("Guwahati", odisha_pin["region"])
+
+        status, tripura_pin = client.request("GET", "/api/pincode/799001")
+        self.assertEqual(status, 200)
+        self.assertEqual(tripura_pin["state"], "Tripura")
+        self.assertNotIn("Kolkata", tripura_pin["region"])
+
+        status, wb_pin = client.request("GET", "/api/pincode/734001")
+        self.assertEqual(status, 200)
+        self.assertIn("West Bengal", wb_pin["region"])
+        self.assertNotIn("Guwahati", wb_pin["region"])
+
+        # Verify India Post JSON parsing picks primary delivery office & rejects unassigned PINs
+        class _FakeResp:
+            def __init__(self, payload: list[dict]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        mock_hit = [
+            {
+                "Status": "Success",
+                "PostOffice": [
+                    {
+                        "Name": "Siliguri Bazar",
+                        "BranchType": "Sub Post Office",
+                        "DeliveryStatus": "Non-Delivery",
+                        "District": "Darjeeling",
+                        "State": "West Bengal",
+                    },
+                    {
+                        "Name": "Siliguri H.O",
+                        "BranchType": "Head Post Office",
+                        "DeliveryStatus": "Delivery",
+                        "District": "Darjeeling",
+                        "State": "West Bengal",
+                    },
+                ],
+            }
+        ]
+        with api_handlers._PINCODE_CACHE_LOCK:
+            api_handlers._PINCODE_CACHE.pop("734001", None)
+            api_handlers._PINCODE_CACHE.pop("999999", None)
+
+        with patch("api_handlers.urllib.request.urlopen", return_value=_FakeResp(mock_hit)):
+            status, live_pin = client.request("GET", "/api/pincode/734001")
+            self.assertEqual(status, 200)
+            self.assertEqual(live_pin["source"], "india_post")
+            self.assertEqual(live_pin["area"], "Siliguri H.O")
+            self.assertEqual(live_pin["city"], "Darjeeling")
+            self.assertEqual(live_pin["state"], "West Bengal")
+            self.assertEqual(live_pin["region"], "Siliguri H.O, Darjeeling, West Bengal")
+
+        mock_miss = [{"Message": "No records found", "Status": "Error", "PostOffice": None}]
+        with patch("api_handlers.urllib.request.urlopen", return_value=_FakeResp(mock_miss)):
+            status, miss_pin = client.request("GET", "/api/pincode/999999")
+            self.assertEqual(status, 400)
+            self.assertIn("999999", miss_pin["error"])
+
+        with api_handlers._PINCODE_CACHE_LOCK:
+            api_handlers._PINCODE_CACHE.pop("734001", None)
+            api_handlers._PINCODE_CACHE.pop("999999", None)
 
         status, _ = client.request("GET", "/api/pincode/012345")
+        self.assertEqual(status, 400)
+
+        status, _ = client.request("GET", "/api/pincode/5600")
         self.assertEqual(status, 400)
 
     def test_03_guest_cart_merge_coupons_checkout_and_cancel_stock(self) -> None:

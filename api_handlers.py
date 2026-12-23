@@ -8,6 +8,9 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -33,16 +36,287 @@ ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 
 PINCODE_REGIONS = {
-    "1": ("New Delhi & NCR", 3),
-    "2": ("Lucknow / UP", 4),
-    "3": ("Ahmedabad / Jaipur", 3),
-    "4": ("Mumbai / Pune", 3),
-    "5": ("Bengaluru / Hyderabad", 3),
-    "6": ("Chennai / Kochi", 4),
-    "7": ("Kolkata / Guwahati", 4),
-    "8": ("Patna / Ranchi", 5),
-    "9": ("Special Zone", 6),
+    "1": ("North India Zone", 3),
+    "2": ("North & Central India Zone", 4),
+    "3": ("West India Zone", 3),
+    "4": ("Maharashtra, MP & CG Zone", 3),
+    "5": ("South India Zone", 3),
+    "6": ("Southern Peninsula Zone", 4),
+    "7": ("East & North-East India Zone", 4),
+    "8": ("Bihar & Jharkhand Zone", 5),
+    "9": ("Army Postal Service", 6),
 }
+
+_PINCODE_METRO_PREFIXES = {"110", "380", "400", "411", "500", "560", "600", "700"}
+
+_PINCODE_PREFIX2_STATES = {
+    "11": "Delhi",
+    "12": "Haryana",
+    "13": "Haryana",
+    "14": "Punjab",
+    "15": "Punjab",
+    "16": "Punjab / Chandigarh",
+    "17": "Himachal Pradesh",
+    "18": "Jammu & Kashmir",
+    "19": "Jammu & Kashmir / Ladakh",
+    "20": "Uttar Pradesh",
+    "21": "Uttar Pradesh",
+    "22": "Uttar Pradesh",
+    "23": "Uttar Pradesh",
+    "24": "Uttar Pradesh / Uttarakhand",
+    "25": "Uttar Pradesh",
+    "26": "Uttar Pradesh / Uttarakhand",
+    "27": "Uttar Pradesh",
+    "28": "Uttar Pradesh",
+    "30": "Rajasthan",
+    "31": "Rajasthan",
+    "32": "Rajasthan",
+    "33": "Rajasthan",
+    "34": "Rajasthan",
+    "36": "Gujarat",
+    "37": "Gujarat",
+    "38": "Gujarat",
+    "39": "Gujarat",
+    "40": "Maharashtra",
+    "41": "Maharashtra",
+    "42": "Maharashtra",
+    "43": "Maharashtra",
+    "44": "Maharashtra",
+    "45": "Madhya Pradesh",
+    "46": "Madhya Pradesh",
+    "47": "Madhya Pradesh",
+    "48": "Madhya Pradesh",
+    "49": "Chhattisgarh",
+    "50": "Telangana",
+    "51": "Andhra Pradesh",
+    "52": "Andhra Pradesh",
+    "53": "Andhra Pradesh",
+    "56": "Karnataka",
+    "57": "Karnataka",
+    "58": "Karnataka",
+    "59": "Karnataka",
+    "60": "Tamil Nadu",
+    "61": "Tamil Nadu",
+    "62": "Tamil Nadu",
+    "63": "Tamil Nadu",
+    "64": "Tamil Nadu",
+    "67": "Kerala",
+    "68": "Kerala",
+    "69": "Kerala",
+    "70": "West Bengal",
+    "71": "West Bengal",
+    "72": "West Bengal",
+    "73": "West Bengal",
+    "74": "West Bengal",
+    "75": "Odisha",
+    "76": "Odisha",
+    "77": "Odisha",
+    "78": "Assam",
+    "79": "North East India",
+    "80": "Bihar",
+    "81": "Bihar / Jharkhand",
+    "82": "Bihar / Jharkhand",
+    "83": "Jharkhand",
+    "84": "Bihar",
+    "85": "Bihar",
+    "90": "Army Postal Service",
+    "91": "Army Postal Service",
+    "92": "Army Postal Service",
+    "93": "Army Postal Service",
+    "94": "Army Postal Service",
+    "95": "Army Postal Service",
+    "96": "Army Postal Service",
+    "97": "Army Postal Service",
+    "98": "Army Postal Service",
+    "99": "Army Postal Service",
+}
+
+_PINCODE_PREFIX3_STATES = {
+    "160": "Punjab / Chandigarh",
+    "190": "Jammu & Kashmir",
+    "191": "Jammu & Kashmir",
+    "192": "Jammu & Kashmir",
+    "193": "Jammu & Kashmir",
+    "194": "Ladakh",
+    "248": "Uttarakhand",
+    "249": "Uttarakhand",
+    "263": "Uttarakhand",
+    "396": "Gujarat / Daman & Diu",
+    "403": "Goa",
+    "605": "Puducherry / Tamil Nadu",
+    "682": "Kerala / Lakshadweep",
+    "737": "Sikkim",
+    "744": "Andaman & Nicobar Islands",
+    "790": "Arunachal Pradesh",
+    "791": "Arunachal Pradesh",
+    "792": "Arunachal Pradesh",
+    "793": "Meghalaya",
+    "794": "Meghalaya",
+    "795": "Manipur",
+    "796": "Mizoram",
+    "797": "Nagaland",
+    "798": "Nagaland",
+    "799": "Tripura",
+    "810": "Bihar",
+    "811": "Bihar",
+    "812": "Bihar",
+    "813": "Bihar",
+    "814": "Jharkhand",
+    "815": "Jharkhand",
+    "816": "Jharkhand",
+    "820": "Bihar",
+    "821": "Bihar",
+    "822": "Bihar",
+    "823": "Bihar",
+    "824": "Bihar",
+    "825": "Jharkhand",
+    "826": "Jharkhand",
+    "827": "Jharkhand",
+    "828": "Jharkhand",
+    "829": "Jharkhand",
+}
+
+# Verified 6-digit PINs for offline fallback when external India Post API is unreachable.
+_OFFLINE_KNOWN_PINCODES = {
+    "110001": ("Connaught Place", "New Delhi", "Delhi"),
+    "400001": ("Mumbai G.P.O.", "Mumbai", "Maharashtra"),
+    "560038": ("Indiranagar", "Bengaluru", "Karnataka"),
+    "700001": ("Kolkata G.P.O.", "Kolkata", "West Bengal"),
+    "751001": ("Bhubaneswar G.P.O.", "Khordha", "Odisha"),
+    "799001": ("Agartala H.O.", "West Tripura", "Tripura"),
+}
+
+_PINCODE_CACHE: dict[str, dict[str, Any]] = {}
+_PINCODE_CACHE_LOCK = threading.Lock()
+
+
+def _estimate_pincode_days(code: str) -> int:
+    """Return estimated delivery days for an Indian 6-digit PIN code."""
+    if code[:3] in _PINCODE_METRO_PREFIXES:
+        return 3
+    if code[:3] in {"737", "744"} or code[:2] == "79":
+        return 5
+    _, days = PINCODE_REGIONS.get(code[0], ("India Express Zone", 4))
+    return days
+
+
+def _format_pincode_location(*parts: str) -> str:
+    """Join non-empty address parts cleanly while removing case-insensitive duplicates."""
+    seen: list[str] = []
+    for raw in parts:
+        val = (raw or "").strip()
+        if not val or val.lower() == "na":
+            continue
+        if any(val.lower() == existing.lower() for existing in seen):
+            continue
+        seen.append(val)
+    return ", ".join(seen)
+
+
+def _fetch_india_post_pincode(code: str) -> dict[str, Any] | None:
+    """Query India Post PIN API; returns parsed dict, {'not_found': True}, or None on network error."""
+    url = f"https://api.postalpincode.in/pincode/{code}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        return None
+
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return None
+
+    entry = payload[0]
+    status_str = str(entry.get("Status") or "").strip().lower()
+    post_offices = entry.get("PostOffice")
+    if status_str == "error" and not post_offices:
+        return {"not_found": True}
+    if status_str != "success" or not isinstance(post_offices, list) or not post_offices:
+        return None
+
+    def _po_rank(po: dict[str, Any]) -> tuple[int, int]:
+        delivery_rank = 0 if str(po.get("DeliveryStatus") or "").strip().lower() == "delivery" else 1
+        btype = str(po.get("BranchType") or "").strip().lower()
+        branch_rank = 0 if "head" in btype else (1 if "sub" in btype else 2)
+        return (delivery_rank, branch_rank)
+
+    chosen = min((po for po in post_offices if isinstance(po, dict)), key=_po_rank, default=None)
+    if not chosen:
+        return None
+
+    area = str(chosen.get("Name") or "").strip()
+    district = str(chosen.get("District") or "").strip()
+    state = str(chosen.get("State") or "").strip()
+    office_names: list[str] = []
+    for po in post_offices:
+        if isinstance(po, dict):
+            po_name = str(po.get("Name") or "").strip()
+            if po_name and po_name not in office_names:
+                office_names.append(po_name)
+    return {
+        "area": area,
+        "city": district or area,
+        "state": state,
+        "region": _format_pincode_location(area, district, state),
+        "post_offices": office_names[:6],
+        "source": "india_post",
+    }
+
+
+def _lookup_pincode(code: str) -> dict[str, Any]:
+    """Resolve an Indian 6-digit PIN code via cache, live India Post lookup, or state fallback."""
+    with _PINCODE_CACHE_LOCK:
+        cached = _PINCODE_CACHE.get(code)
+    if cached is not None:
+        return dict(cached)
+
+    live = _fetch_india_post_pincode(code)
+    if live and live.get("not_found"):
+        raise ApiError(400, f"No India Post records found for PIN code {code}. Please verify your PIN code.")
+
+    if live:
+        resolved = live
+    elif code in _OFFLINE_KNOWN_PINCODES:
+        area, city, state = _OFFLINE_KNOWN_PINCODES[code]
+        resolved = {
+            "area": area,
+            "city": city,
+            "state": state,
+            "region": _format_pincode_location(area, city, state),
+            "post_offices": [area],
+            "source": "fallback",
+        }
+    else:
+        state_or_circle = (
+            _PINCODE_PREFIX3_STATES.get(code[:3])
+            or _PINCODE_PREFIX2_STATES.get(code[:2])
+            or PINCODE_REGIONS.get(code[0], ("India", 4))[0]
+        )
+        # Keep city empty on generic fallback so checkout does not auto-fill a guessed city name.
+        clean_state = "" if "/" in state_or_circle or "Zone" in state_or_circle else state_or_circle
+        resolved = {
+            "area": "",
+            "city": "",
+            "state": clean_state,
+            "region": state_or_circle,
+            "post_offices": [],
+            "source": "fallback",
+        }
+
+    resolved["days"] = _estimate_pincode_days(code)
+    if live:
+        with _PINCODE_CACHE_LOCK:
+            _PINCODE_CACHE[code] = dict(resolved)
+    return resolved
 
 COUPONS = {
     "TANVIR10": {"type": "percent", "value": 10, "max_discount": 150, "min_order": 199, "label": "10% off up to ₹150"},
@@ -940,19 +1214,25 @@ def handle_api_request(
         # ------------------------------------------------------------------
         # Addresses & Pincode Serviceability
         # ------------------------------------------------------------------
-        pin_match = re.fullmatch(r"/api/pincode/(\d{6})", path)
+        pin_match = re.fullmatch(r"/api/pincode/([^/]+)", path)
         if method == "GET" and pin_match:
             code = pin_match.group(1)
             if not PINCODE_RE.match(code):
                 raise ApiError(400, "Enter a valid 6-digit Indian pincode (cannot start with 0).")
-            region, days = PINCODE_REGIONS.get(code[0], ("India Express Zone", 4))
+            info = _lookup_pincode(code)
+            days = info["days"]
             eta_dt = datetime.now(timezone.utc) + timedelta(days=days)
             return (
                 200,
                 {
                     "pincode": code,
                     "serviceable": True,
-                    "region": region,
+                    "region": info["region"],
+                    "area": info["area"],
+                    "city": info["city"],
+                    "state": info["state"],
+                    "post_offices": info["post_offices"],
+                    "source": info["source"],
                     "cod_available": True,
                     "free_delivery": True,
                     "estimated_days": days,

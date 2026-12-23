@@ -1324,9 +1324,18 @@
       }
       if (btnId === "checkPincodeBtn") {
         const pin = $("pincodeInput").value.trim();
+        if (!pin) {
+          $("pincodeResult").innerHTML = `<span style="color:var(--red);">Enter a valid 6-digit Indian pincode.</span>`;
+          return;
+        }
+        $("pincodeResult").innerHTML = `<span class="muted-text">Checking delivery for ${esc(pin)}...</span>`;
         try {
-          const info = await api(`/api/pincode/${encodeURIComponent(pin)}`);
-          $("pincodeResult").innerHTML = `<span style="color:var(--green); font-weight:700;">✔ Deliverable to ${esc(info.region)} (${esc(info.pincode)})</span> — Free Delivery by <strong>${esc(info.estimated_date)}</strong> · COD Available`;
+          const info = await resolvePincodeDetails(pin);
+          const covers =
+            Array.isArray(info.post_offices) && info.post_offices.length > 1
+              ? `<div class="muted-text" style="margin-top:4px; font-size:12px;">Post Offices: ${esc(info.post_offices.join(", "))}</div>`
+              : "";
+          $("pincodeResult").innerHTML = `<span style="color:var(--green); font-weight:700;">✔ Deliverable to ${esc(info.region)} (${esc(info.pincode)})</span> — Free Delivery by <strong>${esc(info.estimated_date)}</strong> · COD Available${covers}`;
         } catch (err) {
           $("pincodeResult").innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
         }
@@ -1618,13 +1627,54 @@
       }
     });
 
-    document.addEventListener("input", (e) => {
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.id === "pincodeInput") {
+        e.preventDefault();
+        $("checkPincodeBtn")?.click();
+      }
+    });
+
+    document.addEventListener("input", async (e) => {
       if (e.target.id === "resellCustomInput") {
         state.detail.resellMargin = Math.max(0, Number(e.target.value || 0));
         const p = state.detail.data.product;
         const base = state.detail.returnType === "defect_only" ? p.defect_price : p.price;
         $("resellCustomerPrice").textContent = inr(base + state.detail.resellMargin);
         $("resellProfitPill").textContent = `Your Profit: ${inr(state.detail.resellMargin)}`;
+      }
+      if (e.target.id === "addrCity" || e.target.id === "addrState") {
+        delete e.target.dataset.autofilled;
+      }
+      if (e.target.id === "addrPincode") {
+        const pin = e.target.value.trim();
+        const hint = ensureAddrPincodeHint(e.target);
+        if (pin.length < 6) {
+          if (hint) hint.innerHTML = "";
+          return;
+        }
+        if (!/^[1-9]\d{5}$/.test(pin)) {
+          if (hint) hint.innerHTML = `<span style="color:var(--red);">Enter a valid 6-digit Indian pincode (cannot start with 0).</span>`;
+          return;
+        }
+        if (hint) hint.textContent = "Detecting city & state...";
+        try {
+          const info = await resolvePincodeDetails(pin);
+          if ($("addrPincode")?.value.trim() !== pin) return;
+          const cityEl = $("addrCity");
+          const stateEl = $("addrState");
+          if (cityEl && info.city && (!cityEl.value.trim() || cityEl.dataset.autofilled === "1")) {
+            cityEl.value = info.city;
+            cityEl.dataset.autofilled = "1";
+          }
+          if (stateEl && info.state && (!stateEl.value.trim() || stateEl.dataset.autofilled === "1")) {
+            stateEl.value = info.state;
+            stateEl.dataset.autofilled = "1";
+          }
+          if (hint) hint.innerHTML = `<span style="color:var(--green);">✔ ${esc(info.region)}</span>`;
+        } catch (err) {
+          if ($("addrPincode")?.value.trim() !== pin) return;
+          if (hint) hint.innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+        }
       }
     });
 
@@ -1716,6 +1766,76 @@
         }
       }
     });
+  }
+
+  function formatPincodeParts(...parts) {
+    const seen = [];
+    for (const raw of parts) {
+      const val = String(raw || "").trim();
+      if (!val || val.toLowerCase() === "na") continue;
+      if (seen.some((s) => s.toLowerCase() === val.toLowerCase())) continue;
+      seen.push(val);
+    }
+    return seen.join(", ");
+  }
+
+  function ensureAddrPincodeHint(inputEl) {
+    let hint = $("addrPincodeHint");
+    if (!hint && inputEl && inputEl.parentNode) {
+      hint = document.createElement("div");
+      hint.id = "addrPincodeHint";
+      hint.className = "muted-text";
+      hint.style.cssText = "font-size:12px; margin-top:4px;";
+      inputEl.parentNode.appendChild(hint);
+    }
+    return hint;
+  }
+
+  async function resolvePincodeDetails(pin) {
+    const info = await api(`/api/pincode/${encodeURIComponent(pin)}`);
+    if (info.source !== "fallback" || info.city) return info;
+
+    // If the server only had circle-level fallback (e.g. India Post unreachable from server), try browser fetch cleanly.
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 2000) : null;
+    try {
+      const resp = await fetch(`https://api.postalpincode.in/pincode/${encodeURIComponent(pin)}`, ctrl ? { signal: ctrl.signal } : {});
+      if (!resp.ok) return info;
+      const data = await resp.json();
+      const entry = Array.isArray(data) ? data[0] : null;
+      if (entry?.Status === "Error" && !entry.PostOffice) {
+        throw new Error(`No India Post records found for PIN code ${pin}. Please verify your PIN code.`);
+      }
+      if (entry?.Status !== "Success" || !Array.isArray(entry.PostOffice) || !entry.PostOffice.length) {
+        return info;
+      }
+      const rankPo = (po) => {
+        const d = String(po.DeliveryStatus || "").toLowerCase() === "delivery" ? 0 : 1;
+        const bt = String(po.BranchType || "").toLowerCase();
+        const b = bt.includes("head") ? 0 : bt.includes("sub") ? 1 : 2;
+        return d * 10 + b;
+      };
+      const sorted = [...entry.PostOffice].sort((a, b) => rankPo(a) - rankPo(b));
+      const chosen = sorted[0];
+      const area = String(chosen.Name || "").trim();
+      const district = String(chosen.District || "").trim();
+      const stateName = String(chosen.State || "").trim();
+      const names = [...new Set(entry.PostOffice.map((p) => String(p.Name || "").trim()).filter(Boolean))];
+      return {
+        ...info,
+        area,
+        city: district || area,
+        state: stateName,
+        region: formatPincodeParts(area, district, stateName) || info.region,
+        post_offices: names.slice(0, 6),
+        source: "india_post_client",
+      };
+    } catch (err) {
+      if (err && err.message && err.message.startsWith("No India Post records")) throw err;
+      return info;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async function toggleWishlist(productId) {
