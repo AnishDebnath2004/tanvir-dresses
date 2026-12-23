@@ -131,7 +131,7 @@
 
           <div class="steps-strip">
             <div class="step-mini"><b>1. Open Your Shop</b>Sign in or register your boutique/loom in 30 seconds.</div>
-            <div class="step-mini"><b>2. Upload Catalog</b>Add photos, sizes, colors, and defect-return discounts.</div>
+            <div class="step-mini"><b>2. Upload Catalog</b>Add photos, sizes, colors, and competitive pricing.</div>
             <div class="step-mini"><b>3. Fulfill Orders</b>Mark orders packed and shipped as buyers check out.</div>
           </div>
         </section>
@@ -512,10 +512,7 @@
           <div><label class="field-label">Selling Price (₹)</label><input type="number" class="field-input" id="npPrice" min="49" value="499" required /></div>
           <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="npMrp" min="49" value="1299" required /></div>
         </div>
-        <div class="form-grid-2">
-          <div><label class="field-label">Stock Quantity</label><input type="number" class="field-input" id="npStock" min="1" value="35" required /></div>
-          <div><label class="field-label">Defect-Return Discount (₹)</label><input type="number" class="field-input" id="npDefectDisc" min="0" value="25" /></div>
-        </div>
+        <div><label class="field-label">Stock Quantity</label><input type="number" class="field-input" id="npStock" min="1" value="35" required /></div>
         <div class="form-grid-2">
           <div><label class="field-label">Sizes (comma separated)</label><input class="field-input" id="npSizes" value="S, M, L, XL" /></div>
           <div><label class="field-label">Colors (comma separated)</label><input class="field-input" id="npColors" value="Magenta, Royal Blue" /></div>
@@ -767,7 +764,7 @@
               price: Number($("npPrice").value),
               mrp: Number($("npMrp").value),
               stock: Number($("npStock").value),
-              wrong_defect_discount: Number($("npDefectDisc").value || 0),
+              wrong_defect_discount: 0,
               sizes: $("npSizes").value,
               colors: $("npColors").value,
               fabric: $("npFabric").value.trim(),

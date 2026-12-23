@@ -403,13 +403,13 @@
   }
 
   function renderProductDetail() {
-    const { data, size, color, returnType, resellEnabled, resellMargin } = state.detail;
+    const { data, size, color, resellEnabled, resellMargin } = state.detail;
     const p = data.product;
     const reviews = data.reviews || [];
     const breakdown = data.rating_breakdown || {};
     const related = data.related_products || [];
     const wish = state.wishlistIds.has(p.id);
-    const activePrice = returnType === "defect_only" ? p.defect_price : p.price;
+    const activePrice = p.price;
     const totalReviews = Math.max(1, reviews.length);
 
     $("productDetailContainer").innerHTML = `
@@ -461,28 +461,8 @@
               <span class="rating-pill">${p.rating} ★</span>
               <span class="muted-text">${p.rating_count} Ratings · ${reviews.length} Reviews</span>
               <span class="delivery-pill">${p.free_delivery ? "🚚 Free Delivery" : ""}</span>
+              <span class="delivery-pill">↩️ 7-Day Easy Returns</span>
               <span class="delivery-pill">${p.stock > 5 ? `In Stock (${p.stock})` : p.stock > 0 ? `Only ${p.stock} left!` : "Out of Stock"}</span>
-            </div>
-
-            <!-- TANVIR DRESSES Dual Return Pricing -->
-            <div style="margin-top:16px;">
-              <div class="field-label">Select Return Option (TANVIR DRESSES Smart Savings)</div>
-              <div class="return-options-grid">
-                <div class="return-option-card ${returnType === "all" ? "active" : ""}" data-return-type="all">
-                  <div style="display:flex; justify-content:space-between; font-weight:700;">
-                    <span>All Returns (Easy 7-Day)</span>
-                    <span>${inr(p.price)}</span>
-                  </div>
-                  <div class="muted-text" style="font-size:0.8rem;">Return for size, fit, or any reason</div>
-                </div>
-                <div class="return-option-card ${returnType === "defect_only" ? "active" : ""}" data-return-type="defect_only">
-                  <div style="display:flex; justify-content:space-between; font-weight:700; color:var(--green);">
-                    <span>Wrong / Defect Only</span>
-                    <span>${inr(p.defect_price)}</span>
-                  </div>
-                  <div class="muted-text" style="font-size:0.8rem;">Save extra ${inr(p.wrong_defect_discount)} instantly!</div>
-                </div>
-              </div>
             </div>
           </div>
 
@@ -763,9 +743,7 @@
                 <span>${it.quantity}</span>
                 <button type="button" data-cart-qty="${it.id}" data-delta="1">+</button>
               </div>
-              <button type="button" class="chip-btn ${it.return_type === "defect_only" ? "active" : ""}" data-toggle-cart-return="${it.id}" data-next-return="${it.return_type === "defect_only" ? "all" : "defect_only"}">
-                ${it.return_type === "defect_only" ? `✔ Defect-Only (-${inr(it.wrong_defect_discount)})` : `Save ${inr(it.wrong_defect_discount)} w/ Defect Return`}
-              </button>
+              <span class="muted-text" style="font-size:0.78rem;">7-Day Easy Returns</span>
             </div>
           </div>
         </div>
@@ -1359,8 +1337,7 @@
       }
       if (btnId === "copyResellPitchBtn") {
         const p = state.detail.data.product;
-        const base = state.detail.returnType === "defect_only" ? p.defect_price : p.price;
-        const custPrice = base + Number(state.detail.resellMargin || 0);
+        const custPrice = p.price + Number(state.detail.resellMargin || 0);
         const text = `✨ *${p.title}*\n💰 Price: ${inr(custPrice)} (Free Delivery + COD Available)\n📏 Sizes: ${(p.sizes || []).join(", ")}\n🧵 Fabric: ${p.fabric}\nReply to book yours today!`;
         navigator.clipboard?.writeText(text).catch(() => {});
         toast("WhatsApp catalog pitch copied!");
@@ -1660,8 +1637,7 @@
       if (e.target.id === "resellCustomInput") {
         state.detail.resellMargin = Math.max(0, Number(e.target.value || 0));
         const p = state.detail.data.product;
-        const base = state.detail.returnType === "defect_only" ? p.defect_price : p.price;
-        $("resellCustomerPrice").textContent = inr(base + state.detail.resellMargin);
+        $("resellCustomerPrice").textContent = inr(p.price + state.detail.resellMargin);
         $("resellProfitPill").textContent = `Your Profit: ${inr(state.detail.resellMargin)}`;
       }
       if (e.target.id === "addrCity" || e.target.id === "addrState") {
