@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.cookiejar
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -20,7 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from seed_data import DEMO_PASSWORD
+from seed_data import DEMO_PASSWORD, seed_database
 from server import create_server
 
 
@@ -435,6 +436,94 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(len(res["products"]) >= 2)
         self.assertTrue(all(p["category_slug"] == "women-ethnic" for p in res["products"]))
+
+    def test_07_cross_container_cart_and_session_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_a = Path(td) / "container_a.db"
+            db_b = Path(td) / "container_b.db"
+            seed_database(db_a)
+            seed_database(db_b)
+
+            # Seed an unrelated cart row on container B so cart item IDs differ across containers.
+            api_handlers.handle_api_request("POST", "/api/cart", "", "tanvir_guest=otherguest1", {"product_id": 2, "quantity": 1}, db_b)
+
+            def _apply_cookies(jar: dict[str, str], cookies_out: list[tuple[str, str]]) -> str:
+                for k, v in cookies_out:
+                    if v == "":
+                        jar.pop(k, None)
+                    else:
+                        jar[k] = v
+                return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+            jar: dict[str, str] = {}
+            with patch.dict(os.environ, {"VERCEL": "1"}):
+                # Login and add 1 item on Container A
+                st, _, ck = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/auth/login",
+                    "",
+                    "",
+                    {"identifier": "buyer@tanvirdresses.demo", "password": DEMO_PASSWORD},
+                    db_a,
+                )
+                self.assertEqual(st, 200)
+                cookie_hdr = _apply_cookies(jar, ck)
+
+                st, cart_a, ck = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/cart",
+                    "",
+                    cookie_hdr,
+                    {"product_id": 1, "quantity": 1},
+                    db_a,
+                )
+                self.assertEqual(st, 201)
+                self.assertEqual(cart_a["item_count"], 1)
+                item_id = cart_a["items"][0]["id"]
+                cookie_hdr = _apply_cookies(jar, ck)
+
+                # Container B still retains session & item, and handles PATCH despite ID collision
+                st, me_b, ck = api_handlers.handle_api_request("GET", "/api/me", "", cookie_hdr, None, db_b)
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(me_b["user"])
+                self.assertEqual(me_b["cart_count"], 1)
+                cookie_hdr = _apply_cookies(jar, ck)
+
+                st, patch_b, ck = api_handlers.handle_api_request(
+                    "PATCH",
+                    f"/api/cart/{item_id}",
+                    "",
+                    cookie_hdr,
+                    {"quantity": 2},
+                    db_b,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(patch_b["item_count"], 2)
+                cookie_hdr = _apply_cookies(jar, ck)
+
+                # Remove item on Container B -> updates cookie to empty cart
+                st, del_b, ck = api_handlers.handle_api_request(
+                    "DELETE",
+                    f"/api/cart/{patch_b['items'][0]['id']}",
+                    "",
+                    cookie_hdr,
+                    None,
+                    db_b,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(del_b["item_count"], 0)
+                self.assertEqual(del_b["items"], [])
+                cookie_hdr = _apply_cookies(jar, ck)
+
+                # Container A (with stale DB row) reconciles cleanly and stays empty for both /api/me & /api/cart
+                st, me_a, _ = api_handlers.handle_api_request("GET", "/api/me", "", cookie_hdr, None, db_a)
+                self.assertEqual(st, 200)
+                self.assertEqual(me_a["cart_count"], 0)
+
+                st, cart_a_after, _ = api_handlers.handle_api_request("GET", "/api/cart", "", cookie_hdr, None, db_a)
+                self.assertEqual(st, 200)
+                self.assertEqual(cart_a_after["item_count"], 0)
+                self.assertEqual(cart_a_after["items"], [])
 
 
 if __name__ == "__main__":

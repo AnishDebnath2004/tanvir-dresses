@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
+import os
 import re
 import secrets
 import sqlite3
@@ -13,8 +16,15 @@ from typing import Any
 
 SESSION_COOKIE = "tanvir_session"
 GUEST_COOKIE = "tanvir_guest"
+CART_COOKIE = "tanvir_cart"
 PBKDF2_ITERATIONS = 120_000
 GUEST_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SIGNING_SECRET = (
+    os.environ.get("TANVIR_SECRET")
+    or os.environ.get("VERCEL_PROJECT_ID")
+    or "tanvir-dresses-signing-secret-2026"
+).encode("utf-8")
+_REVOKED_TOKENS: set[str] = set()
 
 
 def utc_now() -> datetime:
@@ -76,11 +86,91 @@ def serialize_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sign_blob(raw_b64: str) -> str:
+    return hmac.new(_SIGNING_SECRET, raw_b64.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+
+
+def sign_payload(data: dict[str, Any]) -> str:
+    """Serialize and HMAC-sign a compact JSON object into a URL-safe token."""
+    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"{b64}.{_sign_blob(b64)}"
+
+
+def verify_signed_payload(token: str) -> dict[str, Any] | None:
+    """Verify and decode a token produced by sign_payload()."""
+    if not token or "." not in token:
+        return None
+    b64, _, sig = token.rpartition(".")
+    if not b64 or not sig or not hmac.compare_digest(sig, _sign_blob(b64)):
+        return None
+    try:
+        padded = b64 + ("=" * ((4 - len(b64) % 4) % 4))
+        parsed = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def encode_cart_cookie(owner_key: str, items: list[dict[str, Any]]) -> str:
+    """Encode owner-bound cart items into a signed cookie payload."""
+    compact = [
+        {
+            "id": int(it["id"]),
+            "p": int(it["product_id"]),
+            "s": str(it.get("size") or "Free Size")[:40],
+            "c": str(it.get("color") or "")[:40],
+            "r": "defect_only" if it.get("return_type") == "defect_only" else "all",
+            "q": max(1, min(10, int(it.get("quantity") or 1))),
+            "m": max(0, int(it.get("resell_margin") or 0)),
+        }
+        for it in items
+    ]
+    return sign_payload({"o": owner_key, "items": compact})
+
+
+def decode_cart_cookie(token: str, expected_owner_key: str) -> list[dict[str, Any]] | None:
+    """Decode signed cart cookie when signature is valid and owner_key matches."""
+    data = verify_signed_payload(token)
+    if not data or data.get("o") != expected_owner_key:
+        return None
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            pid = int(it["p"])
+            qty = max(1, min(10, int(it["q"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pid < 1:
+            continue
+        cleaned.append(
+            {
+                "id": int(it.get("id") or 0),
+                "product_id": pid,
+                "size": str(it.get("s") or "Free Size")[:40],
+                "color": str(it.get("c") or "")[:40],
+                "return_type": "defect_only" if it.get("r") == "defect_only" else "all",
+                "quantity": qty,
+                "resell_margin": max(0, int(it.get("m") or 0)),
+            }
+        )
+    return cleaned
+
+
 def create_session(conn: sqlite3.Connection, user_id: int, days: int = 14) -> str:
     """Persist a new authenticated session token and return it."""
-    token = secrets.token_urlsafe(32)
     now = utc_now()
     expires = now + timedelta(days=days)
+    exp_ts = int(expires.timestamp())
+    nonce = secrets.token_urlsafe(12)
+    base = f"v1.{int(user_id)}.{exp_ts}.{nonce}"
+    sig = _sign_blob(base)
+    token = f"{base}.{sig}"
     conn.execute(
         "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
         (token, user_id, utc_iso(now), utc_iso(expires)),
@@ -91,12 +181,13 @@ def create_session(conn: sqlite3.Connection, user_id: int, days: int = 14) -> st
 def delete_session(conn: sqlite3.Connection, token: str) -> None:
     """Revoke an active session token."""
     if token:
+        _REVOKED_TOKENS.add(token)
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
 
 
 def get_user_from_token(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
     """Lookup active user by session token, cleaning up expired tokens."""
-    if not token:
+    if not token or token in _REVOKED_TOKENS:
         return None
     row = conn.execute(
         """
@@ -108,6 +199,27 @@ def get_user_from_token(conn: sqlite3.Connection, token: str) -> dict[str, Any] 
         (token,),
     ).fetchone()
     if not row:
+        # Cross-container fallback for Vercel ephemeral SQLite: verify signed v1 session token.
+        if os.environ.get("VERCEL") and token.startswith("v1."):
+            parts = token.split(".")
+            if len(parts) == 5:
+                base = ".".join(parts[:4])
+                if hmac.compare_digest(parts[4], _sign_blob(base)):
+                    try:
+                        uid = int(parts[1])
+                        exp_ts = int(parts[2])
+                    except ValueError:
+                        return None
+                    if exp_ts <= int(utc_now().timestamp()):
+                        return None
+                    user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+                    if user_row:
+                        exp_iso = utc_iso(datetime.fromtimestamp(exp_ts, tz=timezone.utc))
+                        conn.execute(
+                            "INSERT OR IGNORE INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                            (token, uid, utc_iso(), exp_iso),
+                        )
+                        return serialize_user(user_row)
         return None
     try:
         expires_at = datetime.fromisoformat(row["expires_at"])

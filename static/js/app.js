@@ -138,8 +138,9 @@
   // ---------------------------------------------------------------------------
   async function bootstrap() {
     try {
-      const [me, cats, cart] = await Promise.all([
-        api("/api/me"),
+      // Ensure a single tanvir_guest cookie is issued before parallel reads on fresh sessions.
+      const me = await api("/api/me");
+      const [cats, cart] = await Promise.all([
         api("/api/categories"),
         api("/api/cart"),
       ]);
@@ -160,8 +161,13 @@
     }
   }
 
+  function getCartItemCount(cart = state.cart) {
+    if (!cart || !Array.isArray(cart.items) || !cart.items.length) return 0;
+    return Number(cart.item_count ?? cart.items.reduce((sum, it) => sum + Number(it.quantity || 1), 0)) || 0;
+  }
+
   function updateHeaderBadges() {
-    const cartCount = state.cart ? state.cart.item_count : 0;
+    const cartCount = getCartItemCount();
     $("cartBadge").textContent = String(cartCount);
     $("drawerCartCount").textContent = `(${cartCount} ${cartCount === 1 ? "item" : "items"})`;
 
@@ -683,10 +689,17 @@
   // ---------------------------------------------------------------------------
   // Cart Drawer & Coupons
   // ---------------------------------------------------------------------------
-  function openCartDrawer() {
+  async function openCartDrawer({ skipRefresh = false } = {}) {
     $("cartDrawerBackdrop").classList.remove("hidden");
     $("cartDrawer").classList.remove("hidden");
     renderCartDrawer();
+    if (!skipRefresh) {
+      try {
+        await refreshCart();
+      } catch {
+        // Keep currently rendered cart state if background sync fails.
+      }
+    }
   }
 
   function closeCartDrawer() {
@@ -704,10 +717,11 @@
   }
 
   function renderCartDrawer() {
+    updateHeaderBadges();
     const c = state.cart;
     const body = $("cartDrawerBody");
     const foot = $("cartDrawerFooter");
-    if (!c || !c.items.length) {
+    if (!c || !Array.isArray(c.items) || !c.items.length) {
       body.innerHTML = `
         <div class="empty-state" style="margin:auto 0;">
           <div class="empty-emoji">🛍️</div>
@@ -922,7 +936,9 @@
       api(`/api/cart?coupon=${encodeURIComponent(state.couponCode)}&payment_method=${encodeURIComponent(state.checkoutPayment)}`),
     ]);
     state.cart = cartData;
+    updateHeaderBadges();
     if (!cartData.items.length) {
+      renderCartDrawer();
       toast("Your bag is empty.", "error");
       return;
     }
@@ -1304,7 +1320,7 @@
             await openCheckoutModal();
           } else {
             toast("Added to your bag!");
-            openCartDrawer();
+            openCartDrawer({ skipRefresh: true });
           }
         } catch (err) {
           toast(err.message, "error");
@@ -1521,9 +1537,12 @@
         return;
       }
       if (target.dataset.removeCart) {
-        state.cart = await api(`/api/cart/${target.dataset.removeCart}`, { method: "DELETE" });
-        updateHeaderBadges();
-        renderCartDrawer();
+        try {
+          state.cart = await api(`/api/cart/${target.dataset.removeCart}`, { method: "DELETE" });
+          renderCartDrawer();
+        } catch (err) {
+          toast(err.message, "error");
+        }
         return;
       }
       if (target.dataset.cartQty) {
@@ -1536,7 +1555,6 @@
             method: "PATCH",
             body: { quantity: Math.max(0, item.quantity + delta) },
           });
-          updateHeaderBadges();
           renderCartDrawer();
         } catch (err) {
           toast(err.message, "error");
@@ -1545,11 +1563,15 @@
       }
       if (target.dataset.toggleCartReturn) {
         const cid = target.dataset.toggleCartReturn;
-        state.cart = await api(`/api/cart/${cid}`, {
-          method: "PATCH",
-          body: { return_type: target.dataset.nextReturn },
-        });
-        renderCartDrawer();
+        try {
+          state.cart = await api(`/api/cart/${cid}`, {
+            method: "PATCH",
+            body: { return_type: target.dataset.nextReturn },
+          });
+          renderCartDrawer();
+        } catch (err) {
+          toast(err.message, "error");
+        }
         return;
       }
       if (target.dataset.pickCoupon) {

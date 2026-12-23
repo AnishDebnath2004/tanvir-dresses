@@ -17,10 +17,13 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from auth import (
+    CART_COOKIE,
     GUEST_COOKIE,
     SESSION_COOKIE,
     create_session,
+    decode_cart_cookie,
     delete_session,
+    encode_cart_cookie,
     hash_password,
     merge_guest_data,
     parse_cookies,
@@ -569,6 +572,93 @@ def _build_cart_summary(
     }
 
 
+def _hydrate_cart_from_cookie(
+    conn: sqlite3.Connection,
+    owner_key: str,
+    cookie_header: str | None,
+) -> dict[int, int]:
+    """Reconcile cart_items with signed CART_COOKIE when present; return {cookie_id: db_id} map."""
+    raw_token = parse_cookies(cookie_header).get(CART_COOKIE, "")
+    decoded = decode_cart_cookie(raw_token, owner_key)
+    if decoded is None:
+        return {}
+
+    db_rows = conn.execute(
+        "SELECT id, product_id, size, color, return_type, quantity, resell_margin FROM cart_items WHERE owner_key = ?",
+        (owner_key,),
+    ).fetchall()
+
+    def _sig(items_seq: list[Any], *, from_row: bool) -> list[tuple[int, str, str, str, int, int]]:
+        out = []
+        for it in items_seq:
+            out.append(
+                (
+                    int(it["product_id"]),
+                    str(it["size"]),
+                    str(it["color"]),
+                    str(it["return_type"]),
+                    int(it["quantity"]),
+                    int(it["resell_margin"]),
+                )
+            )
+        out.sort()
+        return out
+
+    db_by_key = {
+        (int(r["product_id"]), str(r["size"]), str(r["color"]), str(r["return_type"])): int(r["id"])
+        for r in db_rows
+    }
+    if _sig(db_rows, from_row=True) == _sig(decoded, from_row=False):
+        return {
+            int(it["id"]): db_by_key[(int(it["product_id"]), str(it["size"]), str(it["color"]), str(it["return_type"]))]
+            for it in decoded
+            if int(it["id"]) > 0 and (int(it["product_id"]), str(it["size"]), str(it["color"]), str(it["return_type"])) in db_by_key
+        }
+
+    conn.execute("DELETE FROM cart_items WHERE owner_key = ?", (owner_key,))
+    aliases: dict[int, int] = {}
+    now = utc_iso()
+    for it in decoded:
+        prod = conn.execute("SELECT stock, is_active FROM products WHERE id = ?", (it["product_id"],)).fetchone()
+        if not prod or not prod["is_active"] or int(prod["stock"]) <= 0:
+            continue
+        qty = min(int(it["quantity"]), min(10, int(prod["stock"])))
+        pref_id = int(it.get("id") or 0)
+        can_reuse = pref_id > 0 and conn.execute("SELECT 1 FROM cart_items WHERE id = ?", (pref_id,)).fetchone() is None
+        if can_reuse:
+            conn.execute(
+                """
+                INSERT INTO cart_items (id, owner_key, product_id, size, color, return_type, quantity, resell_margin, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pref_id, owner_key, it["product_id"], it["size"], it["color"], it["return_type"], qty, it["resell_margin"], now),
+            )
+            aliases[pref_id] = pref_id
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO cart_items (owner_key, product_id, size, color, return_type, quantity, resell_margin, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (owner_key, it["product_id"], it["size"], it["color"], it["return_type"], qty, it["resell_margin"], now),
+            )
+            if pref_id > 0 and cur.lastrowid:
+                aliases[pref_id] = int(cur.lastrowid)
+    return aliases
+
+
+def _sync_cart_cookie(
+    conn: sqlite3.Connection,
+    owner_key: str,
+    cookies_out: list[tuple[str, str]],
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach signed CART_COOKIE reflecting owner_key's current cart."""
+    cart_summary = summary if summary is not None else _build_cart_summary(conn, owner_key)
+    cookies_out.append((CART_COOKIE, encode_cart_cookie(owner_key, cart_summary["items"])))
+    return cart_summary
+
+
 def _owner_sets(conn: sqlite3.Connection, owner_key: str) -> tuple[set[int], set[int]]:
     wishlist_ids = {
         int(r["product_id"])
@@ -667,6 +757,7 @@ def handle_api_request(
         user, owner_key, fresh_guest = resolve_identity(conn, cookie_header)
         if fresh_guest:
             cookies_out.append((GUEST_COOKIE, fresh_guest))
+        cart_id_aliases = _hydrate_cart_from_cookie(conn, owner_key, cookie_header)
 
         # ------------------------------------------------------------------
         # Health & Identity
@@ -727,6 +818,7 @@ def handle_api_request(
             merge_guest_data(conn, owner_key, new_user_id)
             token = create_session(conn, new_user_id)
             cookies_out.append((SESSION_COOKIE, token))
+            _sync_cart_cookie(conn, f"user:{new_user_id}", cookies_out)
 
             created_user = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (new_user_id,)).fetchone())
             return 201, {"user": created_user, "message": "Account created successfully."}, cookies_out
@@ -752,12 +844,15 @@ def handle_api_request(
 
             token = create_session(conn, int(row["id"]))
             cookies_out.append((SESSION_COOKIE, token))
+            _sync_cart_cookie(conn, f"user:{int(row['id'])}", cookies_out)
             return 200, {"user": serialize_user(row), "message": "Signed in successfully."}, cookies_out
 
         if method == "POST" and path == "/api/auth/logout":
             req_cookies = parse_cookies(cookie_header)
             delete_session(conn, req_cookies.get(SESSION_COOKIE, ""))
             cookies_out.append((SESSION_COOKIE, ""))
+            guest_tok = req_cookies.get(GUEST_COOKIE, "")
+            cookies_out.append((CART_COOKIE, encode_cart_cookie(f"guest:{guest_tok}", []) if guest_tok else ""))
             return 200, {"ok": True}, cookies_out
 
         if method == "POST" and path == "/api/auth/become-supplier":
@@ -1171,11 +1266,12 @@ def handle_api_request(
                     (owner_key, pid, size, color, return_type, quantity, resell_margin, utc_iso()),
                 )
 
-            return 201, _build_cart_summary(conn, owner_key), cookies_out
+            return 201, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
 
         cart_item_match = re.fullmatch(r"/api/cart/(\d+)", path)
         if method == "PATCH" and cart_item_match:
-            cid = int(cart_item_match.group(1))
+            raw_cid = int(cart_item_match.group(1))
+            cid = cart_id_aliases.get(raw_cid, raw_cid)
             row = conn.execute(
                 """
                 SELECT c.*, p.stock FROM cart_items c
@@ -1191,7 +1287,7 @@ def handle_api_request(
                 qty = _require_int(payload["quantity"], "quantity", minimum=0, maximum=10)
                 if qty == 0:
                     conn.execute("DELETE FROM cart_items WHERE id = ?", (cid,))
-                    return 200, _build_cart_summary(conn, owner_key), cookies_out
+                    return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
                 if qty > int(row["stock"]):
                     raise ApiError(400, f"Only {row['stock']} units left in stock.")
                 conn.execute("UPDATE cart_items SET quantity = ? WHERE id = ?", (qty, cid))
@@ -1204,12 +1300,13 @@ def handle_api_request(
                 margin = _require_int(payload["resell_margin"], "resell_margin", minimum=0, maximum=10000)
                 conn.execute("UPDATE cart_items SET resell_margin = ? WHERE id = ?", (margin, cid))
 
-            return 200, _build_cart_summary(conn, owner_key), cookies_out
+            return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
 
         if method == "DELETE" and cart_item_match:
-            cid = int(cart_item_match.group(1))
+            raw_cid = int(cart_item_match.group(1))
+            cid = cart_id_aliases.get(raw_cid, raw_cid)
             conn.execute("DELETE FROM cart_items WHERE id = ? AND owner_key = ?", (cid, owner_key))
-            return 200, _build_cart_summary(conn, owner_key), cookies_out
+            return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
 
         # ------------------------------------------------------------------
         # Addresses & Pincode Serviceability
@@ -1464,6 +1561,7 @@ def handle_api_request(
                 )
 
             conn.execute("DELETE FROM cart_items WHERE owner_key = ?", (owner_key,))
+            cookies_out.append((CART_COOKIE, encode_cart_cookie(owner_key, [])))
             order_row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
             return 201, {"order": _serialize_order(conn, order_row)}, cookies_out
 
