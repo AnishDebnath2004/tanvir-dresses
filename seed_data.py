@@ -16,7 +16,7 @@ SEED_CATEGORIES = [
         "name": "Women Ethnic",
         "tagline": "Sarees, Kurtis & Festive Suits",
         "subcategories": ["Sarees", "Kurtis", "Kurta Sets", "Lehengas"],
-        "image": "/static/images/saree-banarasi.jpg",
+        "image": "/api/placeholder/women-ethnic.svg",
         "sort_order": 1,
     },
     {
@@ -24,7 +24,7 @@ SEED_CATEGORIES = [
         "name": "Women Western",
         "tagline": "Dresses, Tops & Co-ord Sets",
         "subcategories": ["Dresses", "Topwear", "Jeans & Jeggings", "Co-ord Sets"],
-        "image": "/static/images/western-dress.svg",
+        "image": "/api/placeholder/women-western.svg",
         "sort_order": 2,
     },
     {
@@ -32,7 +32,7 @@ SEED_CATEGORIES = [
         "name": "Men",
         "tagline": "Shirts, Polos, Denim & Kurtas",
         "subcategories": ["Casual Shirts", "T-Shirts & Polos", "Jeans & Trousers", "Ethnic Kurtas"],
-        "image": "/static/images/mens-shirt.jpg",
+        "image": "/api/placeholder/men.svg",
         "sort_order": 3,
     },
     {
@@ -40,7 +40,7 @@ SEED_CATEGORIES = [
         "name": "Kids",
         "tagline": "Festive Wear, Sets & Toys",
         "subcategories": ["Boys Ethnic", "Girls Dresses", "Infant Sets", "Toys & Games"],
-        "image": "/static/images/kids-ethnic.jpg",
+        "image": "/api/placeholder/kids.svg",
         "sort_order": 4,
     },
 ]
@@ -71,7 +71,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Magenta", "Royal Maroon", "Peacock Green"],
             "fabric": "Banarasi Art Silk (5.5m Saree + 0.8m Blouse)",
             "brand": "Radha Silk Looms",
-            "images": ["/static/images/saree-banarasi.jpg"],
+            "images": ["/api/placeholder/saree-banarasi.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -93,7 +93,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Pastel Teal", "Blush Pink", "Ivory"],
             "fabric": "100% Cambric Cotton",
             "brand": "Noor Ethnic",
-            "images": ["/static/images/kurti-anarkali.jpg"],
+            "images": ["/api/placeholder/kurti-anarkali.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -115,7 +115,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Olive Green", "Classic White", "Steel Blue"],
             "fabric": "70% Cotton, 30% Linen",
             "brand": "UrbanThread",
-            "images": ["/static/images/mens-shirt.jpg"],
+            "images": ["/api/placeholder/mens-shirt.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -137,7 +137,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Marigold Yellow", "Royal Blue"],
             "fabric": "Soft Art Silk Blend",
             "brand": "LittleRoyals",
-            "images": ["/static/images/kids-ethnic.jpg"],
+            "images": ["/api/placeholder/kids-ethnic.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -159,7 +159,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Navy White", "Charcoal", "Burgundy"],
             "fabric": "100% Cotton Pique (220 GSM)",
             "brand": "UrbanThread",
-            "images": ["/static/images/mens-polo.jpg"],
+            "images": ["/api/placeholder/mens-polo.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -181,7 +181,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Dusty Pink", "Emerald Floral"],
             "fabric": "Poly Georgette with Crepe Lining",
             "brand": "RoseBloom",
-            "images": ["/static/images/western-dress.svg"],
+            "images": ["/api/placeholder/western-dress.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -203,7 +203,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Dark Indigo", "Charcoal Wash"],
             "fabric": "98% Cotton, 2% Elastane Denim",
             "brand": "DenimCraft",
-            "images": ["/static/images/denim-jeans.svg"],
+            "images": ["/api/placeholder/denim-jeans.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -225,7 +225,7 @@ def _seed_products(supplier_ids: dict[str, int]) -> list[dict]:
             "colors": ["Sky Blue", "Mint Green"],
             "fabric": "100% Handloom Pure Cotton",
             "brand": "Radha Silk Looms",
-            "images": ["/static/images/cotton-saree.svg"],
+            "images": ["/api/placeholder/cotton-saree.svg"],
             "m_trusted": 1,
             "dispatch_days": 2,
         },
@@ -248,6 +248,38 @@ def seed_database(db_path: str | Path | None = None) -> None:
     pw_hash = hash_password(DEMO_PASSWORD)
 
     with db_session(db_path) as conn:
+        # Migrate any legacy removed static category/product image paths in existing DBs.
+        cat_img_map = {
+            "women-ethnic": "/api/placeholder/women-ethnic.svg",
+            "women-western": "/api/placeholder/women-western.svg",
+            "men": "/api/placeholder/men.svg",
+            "kids": "/api/placeholder/kids.svg",
+        }
+        legacy_img_map = {
+            "/static/images/saree-banarasi.jpg": "/api/placeholder/saree-banarasi.svg",
+            "/static/images/western-dress.svg": "/api/placeholder/western-dress.svg",
+            "/static/images/mens-shirt.jpg": "/api/placeholder/mens-shirt.svg",
+            "/static/images/kids-ethnic.jpg": "/api/placeholder/kids-ethnic.svg",
+            "/static/images/kurti-anarkali.jpg": "/api/placeholder/kurti-anarkali.svg",
+            "/static/images/mens-polo.jpg": "/api/placeholder/mens-polo.svg",
+            "/static/images/denim-jeans.svg": "/api/placeholder/denim-jeans.svg",
+            "/static/images/cotton-saree.svg": "/api/placeholder/cotton-saree.svg",
+        }
+        for slug, new_img in cat_img_map.items():
+            conn.execute(
+                "UPDATE categories SET image = ? WHERE slug = ? AND image LIKE '/static/images/%'",
+                (new_img, slug),
+            )
+        for old_img, new_img in legacy_img_map.items():
+            conn.execute(
+                "UPDATE products SET images_json = replace(images_json, ?, ?) WHERE images_json LIKE ?",
+                (old_img, new_img, f"%{old_img}%"),
+            )
+            conn.execute(
+                "UPDATE order_items SET product_image = ? WHERE product_image = ?",
+                (new_img, old_img),
+            )
+
         existing_cats = conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0]
         existing_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if existing_cats > 0 and existing_users > 0:

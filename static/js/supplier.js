@@ -598,10 +598,10 @@
         <div>
           <label class="field-label">Product Image (Upload Photo or Use Preset Path)</label>
           <div class="upload-preview-row">
-            <img src="/static/images/saree-banarasi.jpg" id="npImagePreview" class="upload-preview-img" alt="Preview" />
+            <img src="/api/placeholder/product-default.svg" id="npImagePreview" class="upload-preview-img" alt="Preview" />
             <div style="flex:1; display:grid; gap:6px;">
               <input type="file" id="npImageFile" accept=".png,.jpg,.jpeg,.webp,.svg" />
-              <input type="text" class="field-input" id="npImageUrl" value="/static/images/saree-banarasi.jpg" />
+              <input type="text" class="field-input" id="npImageUrl" value="/api/placeholder/product-default.svg" />
             </div>
           </div>
         </div>
@@ -742,7 +742,7 @@
         }
       } else if (e.target.id === "npImageUrl") {
         const prev = $("npImagePreview");
-        if (prev) prev.src = e.target.value.trim() || "/static/images/saree-banarasi.jpg";
+        if (prev) prev.src = e.target.value.trim() || "/api/placeholder/product-default.svg";
       }
     });
 
@@ -865,7 +865,7 @@
               sizes: $("npSizes").value,
               colors: $("npColors").value,
               fabric: $("npFabric").value.trim(),
-              images: [$("npImageUrl").value.trim() || "/static/images/saree-banarasi.jpg"],
+              images: [$("npImageUrl").value.trim() || "/api/placeholder/product-default.svg"],
               description: $("npDesc").value.trim(),
             },
           });

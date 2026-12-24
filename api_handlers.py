@@ -451,7 +451,7 @@ def _serialize_product(
     discount_pct = max(0, round(((mrp - price) / mrp) * 100)) if mrp > price else 0
     sizes = _json_loads(row["sizes_json"], ["Free Size"])
     colors = _json_loads(row["colors_json"], [])
-    images = _json_loads(row["images_json"], ["/static/images/saree-banarasi.jpg"])
+    images = _json_loads(row["images_json"], ["/api/placeholder/product-default.svg"])
     seller_id = int(row["seller_id"])
 
     return {
@@ -563,7 +563,7 @@ def _build_cart_summary(
         eff_disc = defect_disc if is_defect else 0
         unit_effective = max(1, price - eff_disc)
         margin = max(0, int(row["resell_margin"] or 0))
-        images = _json_loads(row["images_json"], ["/static/images/saree-banarasi.jpg"])
+        images = _json_loads(row["images_json"], ["/api/placeholder/product-default.svg"])
         line_total = unit_effective * qty
         seller_id = int(row["seller_id"])
         shop_name = row["shop_name"] or row["seller_name"]
@@ -1928,7 +1928,7 @@ def handle_api_request(
                 if isinstance(images, str):
                     images = [images.strip()] if images.strip() else []
                 if not isinstance(images, list) or not images:
-                    images = ["/static/images/saree-banarasi.jpg"]
+                    images = ["/api/placeholder/product-default.svg"]
 
                 code = f"TD-{2000 + secrets.randbelow(7999)}"
                 while conn.execute("SELECT 1 FROM products WHERE code = ?", (code,)).fetchone():

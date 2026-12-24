@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from api_handlers import UPLOAD_DIR, ApiError, handle_api_request
 from db import BASE_DIR, DEFAULT_DB_PATH, IS_VERCEL
+from placeholders import render_placeholder_svg
 from seed_data import seed_database
 
 STATIC_DIR = (BASE_DIR / "static").resolve()
@@ -149,6 +150,17 @@ class TanvirDressesHandlerMixin:
 
     def do_GET(self) -> None:
         req_path, _ = _resolve_request_target(self.path)
+
+        if req_path.startswith("/api/placeholder/"):
+            slug = req_path[len("/api/placeholder/"):].strip("/")
+            svg_bytes = render_placeholder_svg(slug).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(svg_bytes)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(svg_bytes)
+            return
 
         if req_path.startswith("/api/"):
             self._dispatch_api("GET")

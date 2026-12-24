@@ -437,6 +437,10 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertTrue(len(res["products"]) >= 2)
         self.assertTrue(all(p["category_slug"] == "women-ethnic" for p in res["products"]))
 
+        ph_status, ph_body = client.request("GET", "/api/index?__path=/api/placeholder/saree-banarasi.svg")
+        self.assertEqual(ph_status, 200)
+        self.assertIn(b"<svg", ph_body)
+
     def test_07_cross_container_cart_and_session_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_a = Path(td) / "container_a.db"
