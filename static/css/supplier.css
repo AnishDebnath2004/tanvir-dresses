@@ -367,14 +367,6 @@ code {
   border-bottom: 1px solid var(--border);
 }
 
-.demo-box {
-  background: var(--brand-soft);
-  border: 1px solid rgba(110, 29, 48, 0.16);
-  padding: 14px;
-  border-radius: var(--radius-md);
-  margin-bottom: 18px;
-}
-
 /* ==========================================================================
    Authenticated Supplier Studio Workspace
    ========================================================================== */

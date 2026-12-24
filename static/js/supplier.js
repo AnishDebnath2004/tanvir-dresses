@@ -170,18 +170,10 @@
                   <button type="button" class="chip-btn ${tab === "register" ? "active" : ""}" data-auth-tab="register">Register New Shop</button>
                 </div>
 
-                <div class="demo-box">
-                  <div class="field-label" style="margin-bottom:8px;">⚡ Instant Demo Supplier Login (Password: <code>Demo@123</code>)</div>
-                  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                    <button type="button" class="btn btn-sm btn-primary" data-demo-login="supplier@tanvirdresses.demo">Radha Silk Looms</button>
-                    <button type="button" class="btn btn-sm btn-outline" data-demo-login="urban@tanvirdresses.demo">UrbanThread Studio</button>
-                  </div>
-                </div>
-
                 <form id="supplierLoginForm" class="form-grid ${tab === "login" ? "" : "hidden"}">
                   <div>
                     <label class="field-label">Seller Email or Phone</label>
-                    <input type="text" class="field-input" id="supLoginId" placeholder="supplier@tanvirdresses.demo" required />
+                    <input type="text" class="field-input" id="supLoginId" placeholder="seller@yourshop.com" required />
                   </div>
                   <div>
                     <label class="field-label">Password</label>
@@ -341,13 +333,13 @@
 
         <section class="panel-card">
           <div class="panel-head">
-            <h3>Sample ₹200 Checkout QR Preview</h3>
+            <h3>₹200 Checkout QR Preview</h3>
           </div>
           <div class="upi-qr-preview-box">
             ${
               preview
                 ? `
-                  <img src="${esc(preview.qr_data_uri)}" alt="Sample ₹200 UPI QR" class="upi-qr-img" />
+                  <img src="${esc(preview.qr_data_uri)}" alt="₹200 UPI QR Preview" class="upi-qr-img" />
                   <div><strong>Pay ${inr(preview.amount)}</strong> to <code>${esc(preview.upi_id)}</code></div>
                   <div class="muted-text" style="font-size:0.84rem;">Attached URI encodes your UPI ID and amount automatically for GPay, PhonePe, Paytm, and BHIM.</div>
                 `
@@ -665,25 +657,12 @@
         return;
       }
 
-      const target = e.target.closest("[data-auth-tab], [data-demo-login], [data-sup-view], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
+      const target = e.target.closest("[data-auth-tab], [data-sup-view], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
       if (!target) return;
 
       if (target.dataset.authTab) {
         state.authTab = target.dataset.authTab;
         renderLanding();
-        return;
-      }
-      if (target.dataset.demoLogin) {
-        try {
-          const res = await api("/api/auth/login", {
-            method: "POST",
-            body: { identifier: target.dataset.demoLogin, password: "Demo@123" },
-          });
-          toast(`Welcome back, ${res.user.shop_name || res.user.name}!`);
-          await bootstrap();
-        } catch (err) {
-          toast(err.message, "error");
-        }
         return;
       }
       if (target.dataset.supView) {

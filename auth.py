@@ -169,10 +169,25 @@ def create_session(conn: sqlite3.Connection, user_id: int, days: int = 14) -> st
     now = utc_now()
     expires = now + timedelta(days=days)
     exp_ts = int(expires.timestamp())
-    nonce = secrets.token_urlsafe(12)
-    base = f"v1.{int(user_id)}.{exp_ts}.{nonce}"
-    sig = _sign_blob(base)
-    token = f"{base}.{sig}"
+    user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    claims = {
+        "u": int(user_id),
+        "exp": exp_ts,
+        "j": secrets.token_urlsafe(10),
+    }
+    if user_row:
+        claims.update(
+            {
+                "n": user_row["name"],
+                "e": user_row["email"],
+                "p": user_row["phone"],
+                "r": user_row["role"],
+                "sn": user_row["shop_name"] or "",
+                "sc": user_row["shop_city"] or "Surat, Gujarat",
+                "up": (user_row["upi_id"] if "upi_id" in user_row.keys() else "") or "",
+            }
+        )
+    token = f"v2.{sign_payload(claims)}"
     conn.execute(
         "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
         (token, user_id, utc_iso(now), utc_iso(expires)),
@@ -201,27 +216,46 @@ def get_user_from_token(conn: sqlite3.Connection, token: str) -> dict[str, Any] 
         (token,),
     ).fetchone()
     if not row:
-        # Cross-container fallback for Vercel ephemeral SQLite: verify signed v1 session token.
-        if os.environ.get("VERCEL") and token.startswith("v1."):
-            parts = token.split(".")
-            if len(parts) == 5:
-                base = ".".join(parts[:4])
-                if hmac.compare_digest(parts[4], _sign_blob(base)):
-                    try:
-                        uid = int(parts[1])
-                        exp_ts = int(parts[2])
-                    except ValueError:
-                        return None
-                    if exp_ts <= int(utc_now().timestamp()):
-                        return None
-                    user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-                    if user_row:
-                        exp_iso = utc_iso(datetime.fromtimestamp(exp_ts, tz=timezone.utc))
-                        conn.execute(
-                            "INSERT OR IGNORE INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                            (token, uid, utc_iso(), exp_iso),
-                        )
-                        return serialize_user(user_row)
+        # Cross-container fallback for Vercel ephemeral SQLite: verify signed session token.
+        if os.environ.get("VERCEL") and token.startswith("v2."):
+            claims = verify_signed_payload(token[3:])
+            if not claims:
+                return None
+            try:
+                uid = int(claims["u"])
+                exp_ts = int(claims["exp"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            if exp_ts <= int(utc_now().timestamp()):
+                return None
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if not user_row and claims.get("n"):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO users (
+                        id, name, email, phone, password_hash, role, shop_name, shop_city, upi_id, created_at
+                    ) VALUES (?, ?, ?, ?, '!serverless-session', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uid,
+                        str(claims["n"]),
+                        claims.get("e"),
+                        claims.get("p"),
+                        str(claims.get("r") or "buyer"),
+                        str(claims.get("sn") or ""),
+                        str(claims.get("sc") or "Surat, Gujarat"),
+                        str(claims.get("up") or ""),
+                        utc_iso(),
+                    ),
+                )
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if user_row:
+                exp_iso = utc_iso(datetime.fromtimestamp(exp_ts, tz=timezone.utc))
+                conn.execute(
+                    "INSERT OR IGNORE INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                    (token, uid, utc_iso(), exp_iso),
+                )
+                return serialize_user(user_row)
         return None
     try:
         expires_at = datetime.fromisoformat(row["expires_at"])

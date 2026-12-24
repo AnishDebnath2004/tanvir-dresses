@@ -184,10 +184,11 @@
             <div id="activeChipsBar" class="active-chips-bar hidden"></div>
             <div id="productGrid" class="product-grid"></div>
             <div id="emptyCatalogState" class="empty-state hidden">
-              <div class="empty-emoji">🔎</div>
-              <h3>No matching products found</h3>
-              <p>Try clearing some filters or searching another keyword like Saree, Kurti, or Shirt.</p>
+              <div class="empty-emoji" id="emptyCatalogEmoji">🔎</div>
+              <h3 id="emptyCatalogTitle">No matching products found</h3>
+              <p id="emptyCatalogText">Try clearing some filters or searching another keyword like Saree, Kurti, or Shirt.</p>
               <button type="button" class="btn btn-primary" id="emptyResetBtn">Reset All Filters</button>
+              <a href="/supplier" class="btn btn-primary hidden" id="emptySupplierCta">Open Supplier Studio →</a>
             </div>
           </div>
         </div>
@@ -279,8 +280,12 @@
         </ul>
       </div>
       <div>
-        <h4>Demo Accounts</h4>
-        <p class="muted-text">Buyer: <code>buyer@tanvirdresses.demo</code><br />Supplier: <code>supplier@tanvirdresses.demo</code><br />Password: <code>Demo@123</code></p>
+        <h4>Payments &amp; Support</h4>
+        <ul>
+          <li><a href="#home">Direct Seller UPI QR</a></li>
+          <li><a href="#home">Cash on Delivery (COD)</a></li>
+          <li><a href="#home">7-Day Easy Returns</a></li>
+        </ul>
       </div>
     </div>
   </footer>

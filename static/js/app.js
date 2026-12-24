@@ -278,6 +278,19 @@
 
     if (state.products.length === 0) {
       grid.innerHTML = "";
+      const isCatalogEmpty =
+        state.totalProducts === 0 &&
+        !state.filters.q &&
+        state.filters.category === "all" &&
+        !state.filters.subcategory &&
+        !state.filters.seller_id;
+      $("emptyCatalogEmoji").textContent = isCatalogEmpty ? "🛍️" : "🔎";
+      $("emptyCatalogTitle").textContent = isCatalogEmpty ? "No products listed yet" : "No matching products found";
+      $("emptyCatalogText").textContent = isCatalogEmpty
+        ? "Add real clothing listings from Supplier Studio to showcase products here."
+        : "Try clearing some filters or searching another keyword like Saree, Kurti, or Shirt.";
+      $("emptyResetBtn").classList.toggle("hidden", isCatalogEmpty);
+      $("emptySupplierCta")?.classList.toggle("hidden", !isCatalogEmpty);
       empty.classList.remove("hidden");
       return;
     }
@@ -841,18 +854,10 @@
         <button type="button" class="chip-btn ${defaultTab === "register" ? "active" : ""}" data-auth-tab="register">Create Account</button>
       </div>
 
-      <div style="background:var(--brand-soft); padding:12px; border-radius:10px; margin-bottom:16px;">
-        <div class="field-label" style="margin-bottom:8px;">⚡ One-Click Demo Sign In (Password: <code>Demo@123</code>)</div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button type="button" class="btn btn-sm btn-primary" data-demo-login="buyer@tanvirdresses.demo">Demo Buyer (Ananya)</button>
-          <button type="button" class="btn btn-sm btn-outline" data-demo-login="supplier@tanvirdresses.demo">Demo Supplier (Radha Silk Looms)</button>
-        </div>
-      </div>
-
       <form id="loginForm" class="form-grid ${defaultTab === "login" ? "" : "hidden"}">
         <div>
           <label class="field-label">Email or 10-Digit Phone</label>
-          <input type="text" class="field-input" id="loginIdentifier" placeholder="buyer@tanvirdresses.demo" required />
+          <input type="text" class="field-input" id="loginIdentifier" placeholder="you@example.com" required />
         </div>
         <div>
           <label class="field-label">Password</label>
@@ -1327,7 +1332,7 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-pay-order], [data-copy-upi], [data-auth-tab], [data-demo-login]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-pay-order], [data-copy-upi], [data-auth-tab]");
 
       // Simple ID-targeted actions
       const btnId = e.target.id;
@@ -1683,20 +1688,6 @@
       }
       if (target.dataset.authTab) {
         openAuthModal(target.dataset.authTab);
-        return;
-      }
-      if (target.dataset.demoLogin) {
-        try {
-          const res = await api("/api/auth/login", {
-            method: "POST",
-            body: { identifier: target.dataset.demoLogin, password: "Demo@123" },
-          });
-          closeModal();
-          toast(`Welcome back, ${res.user.name}!`);
-          await bootstrap();
-        } catch (err) {
-          toast(err.message, "error");
-        }
         return;
       }
     });

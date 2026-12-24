@@ -15,13 +15,12 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-import api_handlers
-
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from seed_data import DEMO_PASSWORD, seed_database
+import api_handlers
+from seed_data import seed_database
 from server import create_server
 
 
@@ -79,7 +78,62 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             path.unlink(missing_ok=True)
         cls._tmp_dir.cleanup()
 
-    def test_01_static_and_all_seeded_images_resolve(self) -> None:
+    def _register_user(
+        self,
+        email: str,
+        *,
+        role: str = "buyer",
+        name: str = "Test User",
+        phone: str = "",
+        shop_name: str = "",
+        shop_city: str = "Surat, Gujarat",
+        upi_id: str = "",
+    ) -> tuple[HttpClient, dict]:
+        client = HttpClient(self.base_url)
+        payload = {
+            "name": name,
+            "email": email,
+            "phone": phone,
+            "password": "TestPassword123",
+            "role": role,
+        }
+        if role == "supplier":
+            payload.update({"shop_name": shop_name, "shop_city": shop_city, "upi_id": upi_id})
+        status, res = client.request("POST", "/api/auth/register", payload)
+        self.assertEqual(status, 201, f"Register failed: {res}")
+        return client, res["user"]
+
+    def _create_product(
+        self,
+        supplier: HttpClient,
+        *,
+        title: str,
+        price: int,
+        mrp: int | None = None,
+        category_slug: str = "women-ethnic",
+        subcategory: str = "Sarees",
+        stock: int = 30,
+    ) -> dict:
+        status, created = supplier.request(
+            "POST",
+            "/api/supplier/products",
+            {
+                "title": title,
+                "category_slug": category_slug,
+                "subcategory": subcategory,
+                "description": f"{title} in quality tailored fabric.",
+                "price": price,
+                "mrp": mrp or (price * 2),
+                "wrong_defect_discount": 0,
+                "stock": stock,
+                "sizes": ["S", "M", "L"],
+                "colors": ["Rose Maroon", "Ivory"],
+            },
+        )
+        self.assertEqual(status, 201, f"Create product failed: {created}")
+        return created["product"]
+
+    def test_01_static_categories_and_no_demo_content(self) -> None:
         client = HttpClient(self.base_url)
         for asset in (
             "/",
@@ -91,6 +145,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             "/static/js/supplier.js",
             "/static/images/tanvir-dresses-logo.png",
             "/static/images/tanvir-dresses-icon.png",
+            "/static/images/hero-banner.jpg",
         ):
             status, body = client.request("GET", asset)
             self.assertEqual(status, 200, f"Asset {asset} failed")
@@ -100,7 +155,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         html_text = html_bytes.decode("utf-8")
         self.assertIn("TANVIR DRESSES", html_text)
         self.assertNotIn("meesho", html_text.lower())
-        self.assertNotIn("viewSupplier", html_text)
+        self.assertNotIn("demo", html_text.lower())
         self.assertIn('href="/supplier"', html_text)
 
         _, sup_bytes = client.request("GET", "/supplier")
@@ -108,6 +163,13 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertIn("Supplier Studio", sup_text)
         self.assertIn("/static/js/supplier.js", sup_text)
         self.assertNotIn("/static/js/app.js", sup_text)
+        self.assertNotIn("demo", sup_text.lower())
+
+        for js_path in ("/static/js/app.js", "/static/js/supplier.js"):
+            _, js_bytes = client.request("GET", js_path)
+            js_text = js_bytes.decode("utf-8")
+            self.assertNotIn("Demo@123", js_text)
+            self.assertNotIn("tanvirdresses.demo", js_text)
 
         status, cats = client.request("GET", "/api/categories")
         self.assertEqual(status, 200)
@@ -116,17 +178,25 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             img_status, _ = client.request("GET", cat["image"])
             self.assertEqual(img_status, 200, f"Missing category image: {cat['image']}")
 
+        # Initial catalog starts clean with 0 seeded demo products
         status, prods = client.request("GET", "/api/products?limit=50")
         self.assertEqual(status, 200)
-        self.assertGreaterEqual(len(prods["products"]), 8)
-        for p in prods["products"]:
-            for img in p["images"]:
-                img_status, _ = client.request("GET", img)
-                self.assertEqual(img_status, 200, f"Missing product image: {img}")
+        self.assertEqual(prods["total"], 0)
+        self.assertEqual(prods["products"], [])
 
     def test_02_catalog_search_filters_and_pincode(self) -> None:
-        client = HttpClient(self.base_url)
+        supplier, _ = self._register_user(
+            "loomshop@example.com",
+            role="supplier",
+            name="Meera Textiles",
+            shop_name="Meera Looms",
+            upi_id="meeralooms@okicici",
+        )
+        self._create_product(supplier, title="Banarasi Festive Silk Saree", price=699, category_slug="women-ethnic", subcategory="Sarees")
+        self._create_product(supplier, title="Cotton Floral Kurti", price=399, category_slug="women-ethnic", subcategory="Kurtis")
+        self._create_product(supplier, title="Slim Casual Men Shirt", price=499, category_slug="men", subcategory="Casual Shirts")
 
+        client = HttpClient(self.base_url)
         status, res = client.request("GET", "/api/products?q=Banarasi")
         self.assertEqual(status, 200)
         self.assertTrue(any("Banarasi" in p["title"] for p in res["products"]))
@@ -135,6 +205,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         prices = [p["price"] for p in filtered["products"]]
         self.assertEqual(prices, sorted(prices))
+        self.assertGreaterEqual(len(prices), 2)
         self.assertTrue(all(p["category_slug"] == "women-ethnic" for p in filtered["products"]))
 
         status, pin_ok = client.request("GET", "/api/pincode/560038")
@@ -228,31 +299,29 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
     def test_03_guest_cart_merge_coupons_checkout_and_cancel_stock(self) -> None:
         guest = HttpClient(self.base_url)
 
-        # Pick first product and check initial stock
-        _, detail = guest.request("GET", "/api/products/1")
-        prod = detail["product"]
+        _, listing = guest.request("GET", "/api/products?limit=1")
+        prod = listing["products"][0]
+        pid = prod["id"]
         initial_stock = prod["stock"]
 
-        # Guest adds 2 items with defect-only return & resell margin
+        # Guest adds 2 items with resell margin
         status, cart = guest.request(
             "POST",
             "/api/cart",
             {
-                "product_id": 1,
+                "product_id": pid,
                 "size": prod["sizes"][0],
                 "color": prod["colors"][0],
-                "return_type": "defect_only",
                 "quantity": 2,
                 "resell_margin": 100,
             },
         )
         self.assertEqual(status, 201)
         self.assertEqual(cart["item_count"], 2)
-        self.assertEqual(cart["return_type_discount"], prod["wrong_defect_discount"] * 2)
         self.assertEqual(cart["resell_margin_total"], 200)
 
         # Guest toggles wishlist
-        status, wish = guest.request("POST", "/api/wishlist/toggle", {"product_id": 2})
+        status, wish = guest.request("POST", "/api/wishlist/toggle", {"product_id": pid})
         self.assertEqual(status, 200)
         self.assertTrue(wish["wishlisted"])
 
@@ -262,7 +331,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             "/api/auth/register",
             {
                 "name": "Riya Kapoor",
-                "email": "riya.test@tanvirdresses.demo",
+                "email": "riya.kapoor@example.com",
                 "phone": "9811223344",
                 "password": "TestPassword123",
                 "role": "buyer",
@@ -273,7 +342,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
 
         _, me = guest.request("GET", "/api/me")
         self.assertEqual(me["cart_count"], 2)
-        self.assertIn(2, me["wishlist_ids"])
+        self.assertIn(pid, me["wishlist_ids"])
 
         # Apply coupon & check invalid coupon
         status, bad_cp = guest.request("POST", "/api/cart/coupon", {"coupon_code": "INVALID99"})
@@ -310,7 +379,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(order["resell_margin_total"], 200)
 
         # Verify stock decreased by 2
-        _, after_order = guest.request("GET", "/api/products/1")
+        _, after_order = guest.request("GET", f"/api/products/{pid}")
         self.assertEqual(after_order["product"]["stock"], initial_stock - 2)
 
         # Cancel order and verify stock is restored
@@ -318,25 +387,23 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(cancelled["order"]["status"], "Cancelled")
 
-        _, after_cancel = guest.request("GET", "/api/products/1")
+        _, after_cancel = guest.request("GET", f"/api/products/{pid}")
         self.assertEqual(after_cancel["product"]["stock"], initial_stock)
 
     def test_04_reviews_and_seller_follow(self) -> None:
-        buyer = HttpClient(self.base_url)
-        status, _ = buyer.request(
-            "POST",
-            "/api/auth/login",
-            {"identifier": "buyer@tanvirdresses.demo", "password": DEMO_PASSWORD},
-        )
-        self.assertEqual(status, 200)
+        buyer, _ = self._register_user("buyer.reviews@example.com", name="Neha Verma", phone="9822334455")
+        _, listing = buyer.request("GET", "/api/products?limit=1")
+        prod = listing["products"][0]
+        pid = prod["id"]
+        sid = prod["seller_id"]
 
         status, rev = buyer.request(
             "POST",
-            "/api/products/3/reviews",
+            f"/api/products/{pid}/reviews",
             {
                 "rating": 5,
-                "title": "Crisp linen fabric",
-                "comment": "Very comfortable fit for summer office days.",
+                "title": "Crisp fabric quality",
+                "comment": "Very comfortable fit for festive and casual wear.",
             },
         )
         self.assertEqual(status, 201)
@@ -346,19 +413,20 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(help_res["helpful_count"], 1)
 
-        status, follow1 = buyer.request("POST", "/api/sellers/2/follow", {})
+        status, follow1 = buyer.request("POST", f"/api/sellers/{sid}/follow", {})
         self.assertEqual(status, 200)
         self.assertTrue(follow1["following"])
 
     def test_05_supplier_catalog_upload_and_order_fulfillment(self) -> None:
-        supplier = HttpClient(self.base_url)
-        status, login_res = supplier.request(
-            "POST",
-            "/api/auth/login",
-            {"identifier": "supplier@tanvirdresses.demo", "password": DEMO_PASSWORD},
+        supplier, seller_user = self._register_user(
+            "silkhouse@example.com",
+            role="supplier",
+            name="Kavita Patel",
+            phone="9833445566",
+            shop_name="Kavita Silk House",
+            upi_id="kavitasilk@oksbi",
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(login_res["user"]["role"], "supplier")
+        self.assertEqual(seller_user["role"], "supplier")
 
         # Upload a tiny SVG image via /api/supplier/upload
         svg_b64 = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>').decode()
@@ -380,13 +448,13 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             "POST",
             "/api/supplier/products",
             {
-                "title": "Test Organza Festive Dupatta",
+                "title": "Organza Festive Dupatta",
                 "category_slug": "women-ethnic",
                 "subcategory": "Kurtis",
                 "description": "Lightweight embroidered festive dupatta.",
                 "price": 349,
                 "mrp": 899,
-                "wrong_defect_discount": 20,
+                "wrong_defect_discount": 0,
                 "stock": 15,
                 "sizes": ["Free Size"],
                 "colors": ["Rose Pink"],
@@ -406,10 +474,24 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(edited["product"]["price"], 329)
 
         # Buyer places COD order on the supplier's new product
-        buyer = HttpClient(self.base_url)
-        _, _ = buyer.request("POST", "/api/auth/login", {"identifier": "buyer@tanvirdresses.demo", "password": DEMO_PASSWORD})
+        buyer, _ = self._register_user("codbuyer@example.com", name="Pooja Nair", phone="9844556677")
         _, _ = buyer.request("POST", "/api/cart", {"product_id": new_pid, "quantity": 1})
-        status, order_res = buyer.request("POST", "/api/orders", {"payment_method": "COD", "address_id": 1})
+        status, order_res = buyer.request(
+            "POST",
+            "/api/orders",
+            {
+                "payment_method": "COD",
+                "address": {
+                    "full_name": "Pooja Nair",
+                    "phone": "9844556677",
+                    "house": "22 MG Road",
+                    "street": "Indiranagar",
+                    "pincode": "560038",
+                    "city": "Bengaluru",
+                    "state": "Karnataka",
+                },
+            },
+        )
         self.assertEqual(status, 201)
         order_id = order_res["order"]["id"]
         order_item_id = order_res["order"]["items"][0]["id"]
@@ -434,7 +516,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         client = HttpClient(self.base_url)
         status, res = client.request("GET", "/api/index?__path=/api/products&category=women-ethnic&sort=price_asc")
         self.assertEqual(status, 200)
-        self.assertTrue(len(res["products"]) >= 2)
+        self.assertGreaterEqual(len(res["products"]), 2)
         self.assertTrue(all(p["category_slug"] == "women-ethnic" for p in res["products"]))
 
         ph_status, ph_body = client.request("GET", "/api/index?__path=/api/placeholder/saree-banarasi.svg")
@@ -448,9 +530,6 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
             seed_database(db_a)
             seed_database(db_b)
 
-            # Seed an unrelated cart row on container B so cart item IDs differ across containers.
-            api_handlers.handle_api_request("POST", "/api/cart", "", "tanvir_guest=otherguest1", {"product_id": 2, "quantity": 1}, db_b)
-
             def _apply_cookies(jar: dict[str, str], cookies_out: list[tuple[str, str]]) -> str:
                 for k, v in cookies_out:
                     if v == "":
@@ -459,18 +538,57 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
                         jar[k] = v
                 return "; ".join(f"{k}={v}" for k, v in jar.items())
 
+            # Create identical product catalog ID 1 on both containers (representing shared catalog)
+            for db_path in (db_a, db_b):
+                st_s, _, ck_s = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/auth/register",
+                    "",
+                    "",
+                    {
+                        "name": "Store Seller",
+                        "email": "seller@example.com",
+                        "password": "TestPassword123",
+                        "role": "supplier",
+                        "shop_name": "Store Looms",
+                    },
+                    db_path,
+                )
+                self.assertEqual(st_s, 201)
+                hdr_s = "; ".join(f"{k}={v}" for k, v in ck_s if v)
+                st_p, _, _ = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/supplier/products",
+                    "",
+                    hdr_s,
+                    {
+                        "title": "Handloom Kurta",
+                        "category_slug": "women-ethnic",
+                        "subcategory": "Kurtis",
+                        "description": "Soft handloom cotton kurta.",
+                        "price": 499,
+                        "mrp": 999,
+                        "stock": 10,
+                    },
+                    db_path,
+                )
+                self.assertEqual(st_p, 201)
+
+            # Seed an unrelated cart row on container B so cart item IDs differ across containers.
+            api_handlers.handle_api_request("POST", "/api/cart", "", "tanvir_guest=otherguest1", {"product_id": 1, "quantity": 1}, db_b)
+
             jar: dict[str, str] = {}
             with patch.dict(os.environ, {"VERCEL": "1"}):
-                # Login and add 1 item on Container A
-                st, _, ck = api_handlers.handle_api_request(
+                # Register fresh buyer & add 1 item on Container A (buyer does not exist in Container B yet)
+                st, reg_a, ck = api_handlers.handle_api_request(
                     "POST",
-                    "/api/auth/login",
+                    "/api/auth/register",
                     "",
                     "",
-                    {"identifier": "buyer@tanvirdresses.demo", "password": DEMO_PASSWORD},
+                    {"name": "Anika Sen", "email": "anika.cross@example.com", "password": "TestPassword123", "role": "buyer"},
                     db_a,
                 )
-                self.assertEqual(st, 200)
+                self.assertEqual(st, 201)
                 cookie_hdr = _apply_cookies(jar, ck)
 
                 st, cart_a, ck = api_handlers.handle_api_request(
@@ -486,10 +604,11 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
                 item_id = cart_a["items"][0]["id"]
                 cookie_hdr = _apply_cookies(jar, ck)
 
-                # Container B still retains session & item, and handles PATCH despite ID collision
+                # Container B materializes signed session & cart item, and handles PATCH despite ID collision
                 st, me_b, ck = api_handlers.handle_api_request("GET", "/api/me", "", cookie_hdr, None, db_b)
                 self.assertEqual(st, 200)
                 self.assertIsNotNone(me_b["user"])
+                self.assertEqual(me_b["user"]["email"], reg_a["user"]["email"])
                 self.assertEqual(me_b["cart_count"], 1)
                 cookie_hdr = _apply_cookies(jar, ck)
 
@@ -541,47 +660,30 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         sz = len(sample_mat)
         self.assertGreaterEqual(sz, 25)
         self.assertTrue(sample_mat[sz - 8][8])  # Dark module
-        # Check Version 7+ (140+ bytes) exercises alignment grid & Golay version blocks cleanly
         long_mat = qr.qr_matrix("upi://pay?pa=verylongsellername@okicici&pn=Tanvir%20Dresses%20Boutique%20Collection&am=200.00&cu=INR&tn=Order%20TD-123456%20Direct%20Payment&tr=TD-123456")
         self.assertGreaterEqual(len(long_mat), 45)
 
         # Seller registers without UPI, uploads invalid -> 400, then valid UPI ID
-        seller = HttpClient(self.base_url)
-        st, reg = seller.request(
-            "POST",
-            "/api/auth/register",
-            {
-                "name": "Zoya Textiles",
-                "email": "zoya.shop@tanvirdresses.demo",
-                "phone": "9812345678",
-                "password": "TestPassword123",
-                "role": "supplier",
-                "shop_name": "Zoya Ethnic House",
-                "shop_city": "Kolkata, West Bengal",
-            },
+        seller, reg_user = self._register_user(
+            "zoya.shop@example.com",
+            role="supplier",
+            name="Zoya Textiles",
+            phone="9812345678",
+            shop_name="Zoya Ethnic House",
+            shop_city="Kolkata, West Bengal",
         )
-        self.assertEqual(st, 201)
-        self.assertEqual(reg["user"]["upi_id"], "")
+        self.assertEqual(reg_user["upi_id"], "")
 
-        # Seller lists a Rs.200 dress
-        st, created = seller.request(
-            "POST",
-            "/api/supplier/products",
-            {
-                "title": "Daily Cotton Printed Top",
-                "category_slug": "women-western",
-                "subcategory": "Tops & Tees",
-                "description": "Soft breathable everyday printed cotton top.",
-                "price": 200,
-                "mrp": 399,
-                "wrong_defect_discount": 0,
-                "stock": 20,
-                "sizes": ["S", "M", "L"],
-                "colors": ["Ivory Pink"],
-            },
+        prod = self._create_product(
+            seller,
+            title="Daily Cotton Printed Top",
+            price=200,
+            mrp=399,
+            category_slug="women-western",
+            subcategory="Tops & Tees",
+            stock=20,
         )
-        self.assertEqual(st, 201)
-        prod_id = created["product"]["id"]
+        prod_id = prod["id"]
 
         # Buyer tries UPI order before seller sets UPI ID -> cleanly rejected
         buyer = HttpClient(self.base_url)
