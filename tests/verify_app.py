@@ -464,13 +464,22 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 201)
         new_pid = created["product"]["id"]
 
-        # Edit price & stock
+        # Edit category, subcategory, price & stock
+        status, bad_cat = supplier.request(
+            "PATCH",
+            f"/api/supplier/products/{new_pid}",
+            {"category_slug": "nonexistent-cat"},
+        )
+        self.assertEqual(status, 400)
+
         status, edited = supplier.request(
             "PATCH",
             f"/api/supplier/products/{new_pid}",
-            {"price": 329, "stock": 12},
+            {"category_slug": "women-western", "subcategory": "Dresses", "price": 329, "stock": 12},
         )
         self.assertEqual(status, 200)
+        self.assertEqual(edited["product"]["category_slug"], "women-western")
+        self.assertEqual(edited["product"]["subcategory"], "Dresses")
         self.assertEqual(edited["product"]["price"], 329)
 
         # Buyer places COD order on the supplier's new product

@@ -553,7 +553,25 @@
   // ---------------------------------------------------------------------------
   // Product Modals
   // ---------------------------------------------------------------------------
+  function getCategorySubcategories(categorySlug, includeValue = "") {
+    const cat = state.categories.find((c) => c.slug === categorySlug);
+    const list = Array.isArray(cat?.subcategories) && cat.subcategories.length ? [...cat.subcategories] : ["General"];
+    if (includeValue && !list.includes(includeValue)) {
+      list.unshift(includeValue);
+    }
+    return list;
+  }
+
+  function renderSubcategoryOptions(categorySlug, selectedSubcategory = "") {
+    const subs = getCategorySubcategories(categorySlug, selectedSubcategory);
+    const active = selectedSubcategory && subs.includes(selectedSubcategory) ? selectedSubcategory : subs[0];
+    return subs
+      .map((s) => `<option value="${esc(s)}" ${s === active ? "selected" : ""}>${esc(s)}</option>`)
+      .join("");
+  }
+
   function openAddProductModal() {
+    const defaultCat = state.categories[0]?.slug || "women-ethnic";
     openModal(
       "Add New Catalog Product",
       `
@@ -566,12 +584,14 @@
           <div>
             <label class="field-label">Category</label>
             <select class="field-input" id="npCategory">
-              ${state.categories.map((c) => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join("")}
+              ${state.categories.map((c) => `<option value="${esc(c.slug)}" ${c.slug === defaultCat ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
             </select>
           </div>
           <div>
             <label class="field-label">Subcategory</label>
-            <input class="field-input" id="npSubcategory" value="Sarees" required />
+            <select class="field-input" id="npSubcategory" required>
+              ${renderSubcategoryOptions(defaultCat)}
+            </select>
           </div>
         </div>
         <div class="form-grid-2">
@@ -613,6 +633,20 @@
       `
       <form id="editProductForm" data-prod-id="${prod.id}" class="form-grid">
         <div><label class="field-label">Title</label><input class="field-input" id="epTitle" value="${esc(prod.title)}" required /></div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Category</label>
+            <select class="field-input" id="epCategory">
+              ${state.categories.map((c) => `<option value="${esc(c.slug)}" ${c.slug === prod.category_slug ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <label class="field-label">Subcategory</label>
+            <select class="field-input" id="epSubcategory" required>
+              ${renderSubcategoryOptions(prod.category_slug, prod.subcategory)}
+            </select>
+          </div>
+        </div>
         <div class="form-grid-2">
           <div><label class="field-label">Price (₹)</label><input type="number" class="field-input" id="epPrice" value="${prod.price}" min="49" required /></div>
           <div><label class="field-label">MRP (₹)</label><input type="number" class="field-input" id="epMrp" value="${prod.mrp}" min="49" required /></div>
@@ -726,7 +760,13 @@
     });
 
     document.addEventListener("change", (e) => {
-      if (e.target.id === "npImageFile" && e.target.files[0]) {
+      if (e.target.id === "npCategory") {
+        const subEl = $("npSubcategory");
+        if (subEl) subEl.innerHTML = renderSubcategoryOptions(e.target.value);
+      } else if (e.target.id === "epCategory") {
+        const subEl = $("epSubcategory");
+        if (subEl) subEl.innerHTML = renderSubcategoryOptions(e.target.value);
+      } else if (e.target.id === "npImageFile" && e.target.files[0]) {
         const file = e.target.files[0];
         const reader = new FileReader();
         reader.onload = async () => {
@@ -865,6 +905,8 @@
             method: "PATCH",
             body: {
               title: $("epTitle").value.trim(),
+              category_slug: $("epCategory").value,
+              subcategory: $("epSubcategory").value,
               price: Number($("epPrice").value),
               mrp: Number($("epMrp").value),
               stock: Number($("epStock").value),

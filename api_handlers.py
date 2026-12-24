@@ -1983,14 +1983,18 @@ def handle_api_request(
                     raise ApiError(404, "Product not found in your catalog.")
 
                 title = _clean_str(payload.get("title", existing["title"]), "Product title", max_len=140)
+                category_slug = _clean_str(payload.get("category_slug", existing["category_slug"]), "Category", max_len=60)
+                if not conn.execute("SELECT 1 FROM categories WHERE slug = ?", (category_slug,)).fetchone():
+                    raise ApiError(400, "Selected category does not exist.")
+                subcategory = _clean_str(payload.get("subcategory", existing["subcategory"]), "Subcategory", max_len=60)
                 price = _require_int(payload.get("price", existing["price"]), "Price", minimum=49, maximum=250000)
                 mrp = _require_int(payload.get("mrp", existing["mrp"]), "MRP", minimum=price, maximum=500000)
                 stock = _require_int(payload.get("stock", existing["stock"]), "Stock", minimum=0, maximum=10000)
                 is_active = 1 if payload.get("is_active", bool(existing["is_active"])) else 0
 
                 conn.execute(
-                    "UPDATE products SET title = ?, price = ?, mrp = ?, stock = ?, is_active = ? WHERE id = ?",
-                    (title, price, mrp, stock, is_active, pid),
+                    "UPDATE products SET title = ?, category_slug = ?, subcategory = ?, price = ?, mrp = ?, stock = ?, is_active = ? WHERE id = ?",
+                    (title, category_slug, subcategory, price, mrp, stock, is_active, pid),
                 )
                 updated = conn.execute(
                     """
