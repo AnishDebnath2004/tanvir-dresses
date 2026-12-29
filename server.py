@@ -181,6 +181,19 @@ class TanvirDressesHandlerMixin:
             if not target_upload.is_relative_to(upload_root):
                 self._send_json(403, {"error": "Forbidden path."})
                 return
+            from backends import get_cloud_uploaded_image
+
+            cloud_media = get_cloud_uploaded_image(target_upload.name)
+            if cloud_media is not None:
+                raw_bytes, ctype = cloud_media
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                if getattr(self, "command", "GET") != "HEAD":
+                    self.wfile.write(raw_bytes)
+                return
             self._send_file(target_upload)
             return
 
@@ -250,6 +263,9 @@ def main() -> None:
     args = parser.parse_args()
 
     os.environ.setdefault("VERBOSE_HTTP", "1")
+    from env_loader import load_local_env
+
+    load_local_env()
     srv = create_server(host=args.host, port=args.port, db_path=args.db)
     print(f"TANVIR DRESSES running at http://{args.host}:{srv.server_port}/")
     try:

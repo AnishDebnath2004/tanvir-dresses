@@ -164,12 +164,22 @@ def decode_cart_cookie(token: str, expected_owner_key: str) -> list[dict[str, An
     return cleaned
 
 
-def create_session(conn: sqlite3.Connection, user_id: int, days: int = 14) -> str:
+def create_session(
+    conn: sqlite3.Connection,
+    user_id: int,
+    days: int = 14,
+    *,
+    store: Any = None,
+) -> str:
     """Persist a new authenticated session token and return it."""
     now = utc_now()
     expires = now + timedelta(days=days)
     exp_ts = int(expires.timestamp())
-    user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    user_row = (
+        store.users_orders.get_user_by_id(user_id)
+        if store is not None
+        else conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    )
     claims = {
         "u": int(user_id),
         "exp": exp_ts,
@@ -188,24 +198,58 @@ def create_session(conn: sqlite3.Connection, user_id: int, days: int = 14) -> st
             }
         )
     token = f"v2.{sign_payload(claims)}"
-    conn.execute(
-        "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        (token, user_id, utc_iso(now), utc_iso(expires)),
-    )
+    if store is not None:
+        store.set_session(token, int(user_id), utc_iso(now), utc_iso(expires))
+    else:
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (token, user_id, utc_iso(now), utc_iso(expires)),
+        )
     return token
 
 
-def delete_session(conn: sqlite3.Connection, token: str) -> None:
+def delete_session(conn: sqlite3.Connection, token: str, *, store: Any = None) -> None:
     """Revoke an active session token."""
     if token:
         _REVOKED_TOKENS.add(token)
-        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        if store is not None:
+            store.delete_session(token)
+        else:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
 
 
-def get_user_from_token(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
+def get_user_from_token(conn: sqlite3.Connection, token: str, *, store: Any = None) -> dict[str, Any] | None:
     """Lookup active user by session token, cleaning up expired tokens."""
     if not token or token in _REVOKED_TOKENS:
         return None
+    if store is not None:
+        sess = store.get_session(token)
+        if sess:
+            try:
+                expires_at = datetime.fromisoformat(sess["expires_at"])
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                delete_session(conn, token, store=store)
+                return None
+            if expires_at <= utc_now():
+                delete_session(conn, token, store=store)
+                return None
+            user_row = store.users_orders.get_user_by_id(int(sess["user_id"]))
+            return serialize_user(user_row) if user_row else None
+
+        # Only allow stateless SQLite fallback when Redis is NOT configured
+        # (and never bypass explicit logout in Redis or Supabase DB sessions).
+        if (
+            os.environ.get("VERCEL")
+            and token.startswith("v2.")
+            and store.state.backend_name != "redis"
+            and store.users_orders.backend_name == "sqlite"
+        ):
+            pass  # fall through to existing SQLite cross-container recovery below
+        else:
+            return None
+
     row = conn.execute(
         """
         SELECT u.*, s.expires_at
@@ -286,6 +330,8 @@ def parse_cookies(cookie_header: str | None) -> dict[str, str]:
 def resolve_identity(
     conn: sqlite3.Connection,
     cookie_header: str | None,
+    *,
+    store: Any = None,
 ) -> tuple[dict[str, Any] | None, str, str | None]:
     """Resolve authenticated user or guest owner_key from request cookies.
 
@@ -293,7 +339,7 @@ def resolve_identity(
     """
     cookies = parse_cookies(cookie_header)
     session_token = cookies.get(SESSION_COOKIE, "")
-    user = get_user_from_token(conn, session_token)
+    user = get_user_from_token(conn, session_token, store=store)
     if user:
         return user, f"user:{user['id']}", None
 
@@ -305,11 +351,25 @@ def resolve_identity(
     return None, f"guest:{fresh_guest}", fresh_guest
 
 
-def merge_guest_data(conn: sqlite3.Connection, guest_owner_key: str, user_id: int) -> None:
+def merge_guest_data(
+    conn: sqlite3.Connection,
+    guest_owner_key: str,
+    user_id: int,
+    *,
+    store: Any = None,
+) -> None:
     """Merge guest cart, wishlist, addresses, and seller follows into user account."""
     if not guest_owner_key or not guest_owner_key.startswith("guest:"):
         return
     user_owner_key = f"user:{user_id}"
+    if store is not None:
+        store.state.merge_guest_cart(
+            guest_owner_key,
+            user_owner_key,
+            lambda pid: int((store.catalog.get_product(pid) or {}).get("stock") or 1),
+        )
+        store.users_orders.merge_owner_relations(guest_owner_key, user_owner_key, int(user_id))
+        return
 
     # 1. Merge cart items respecting stock and unique tuple constraint
     guest_cart = conn.execute(

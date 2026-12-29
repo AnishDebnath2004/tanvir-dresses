@@ -7,4 +7,7 @@ __pycache__/
 static/uploads/
 public/
 .vercel/
+.env
+.env.*
+!.env.example
 .DS_Store

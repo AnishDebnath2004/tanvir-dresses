@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -32,7 +33,12 @@ from auth import (
     utc_iso,
     verify_password,
 )
+from backends import (
+    BackendError,
+    MarketplaceStore,
+)
 from db import BASE_DIR, IS_VERCEL, db_session
+from env_loader import storage_status
 from qr import build_upi_uri, qr_svg_data_uri
 
 UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
@@ -514,37 +520,18 @@ def _compute_coupon(coupon_code: str, base_amount: int) -> tuple[str, int, str]:
 
 
 def _build_cart_summary(
-    conn: sqlite3.Connection,
+    store: MarketplaceStore,
     owner_key: str,
     *,
     coupon_code: str = "",
     payment_method: str = "COD",
     strict_coupon: bool = False,
 ) -> dict[str, Any]:
-    rows = conn.execute(
-        """
-        SELECT
-            c.id AS cart_id,
-            c.size,
-            c.color,
-            c.return_type,
-            c.quantity,
-            c.resell_margin,
-            p.*,
-            u.name AS seller_name,
-            u.shop_name,
-            u.shop_city,
-            u.shop_rating,
-            u.shop_followers,
-            u.upi_id AS seller_upi_id
-        FROM cart_items c
-        JOIN products p ON p.id = c.product_id
-        JOIN users u ON u.id = p.seller_id
-        WHERE c.owner_key = ?
-        ORDER BY c.id DESC
-        """,
-        (owner_key,),
-    ).fetchall()
+    raw_items = sorted(store.state.get_cart_items(owner_key), key=lambda x: -int(x["id"]))
+    prods_by_id = store.catalog.get_products_by_ids([int(it["product_id"]) for it in raw_items])
+    sellers_by_id = store.users_orders.get_users_by_ids(
+        [int(p["seller_id"]) for p in prods_by_id.values()]
+    )
 
     items: list[dict[str, Any]] = []
     seller_buckets: dict[int, dict[str, Any]] = {}
@@ -554,19 +541,23 @@ def _build_cart_summary(
     resell_margin_total = 0
     total_qty = 0
 
-    for row in rows:
-        qty = max(1, int(row["quantity"]))
+    for citem in raw_items:
+        row = prods_by_id.get(int(citem["product_id"]))
+        if not row:
+            continue
+        seller = sellers_by_id.get(int(row["seller_id"]), {})
+        qty = max(1, int(citem["quantity"]))
         price = int(row["price"])
         mrp = max(price, int(row["mrp"]))
         defect_disc = int(row["wrong_defect_discount"] or 0)
-        is_defect = row["return_type"] == "defect_only"
+        is_defect = citem["return_type"] == "defect_only"
         eff_disc = defect_disc if is_defect else 0
         unit_effective = max(1, price - eff_disc)
-        margin = max(0, int(row["resell_margin"] or 0))
+        margin = max(0, int(citem["resell_margin"] or 0))
         images = _json_loads(row["images_json"], ["/api/placeholder/product-default.svg"])
         line_total = unit_effective * qty
         seller_id = int(row["seller_id"])
-        shop_name = row["shop_name"] or row["seller_name"]
+        shop_name = str(seller.get("shop_name") or seller.get("name") or "")
 
         subtotal_mrp += mrp * qty
         selling_total += price * qty
@@ -579,7 +570,7 @@ def _build_cart_summary(
             {
                 "seller_id": seller_id,
                 "shop_name": shop_name,
-                "upi_id": row["seller_upi_id"] or "",
+                "upi_id": str(seller.get("upi_id") or ""),
                 "gross_amount": 0,
             },
         )
@@ -587,16 +578,16 @@ def _build_cart_summary(
 
         items.append(
             {
-                "id": int(row["cart_id"]),
+                "id": int(citem["id"]),
                 "product_id": int(row["id"]),
                 "seller_id": seller_id,
                 "code": row["code"],
                 "title": row["title"],
                 "image": images[0],
                 "shop_name": shop_name,
-                "size": row["size"],
-                "color": row["color"],
-                "return_type": row["return_type"],
+                "size": citem["size"],
+                "color": citem["color"],
+                "return_type": citem["return_type"],
                 "quantity": qty,
                 "stock": int(row["stock"]),
                 "unit_mrp": mrp,
@@ -666,11 +657,14 @@ def _build_cart_summary(
 
 
 def _hydrate_cart_from_cookie(
+    store: MarketplaceStore,
     conn: sqlite3.Connection,
     owner_key: str,
     cookie_header: str | None,
 ) -> dict[int, int]:
-    """Reconcile cart_items with signed CART_COOKIE when present; return {cookie_id: db_id} map."""
+    """Reconcile SQLite cart_items with signed CART_COOKIE when Redis is absent."""
+    if store.state.backend_name == "redis" or store.catalog.backend_name != "sqlite":
+        return {}
     raw_token = parse_cookies(cookie_header).get(CART_COOKIE, "")
     decoded = decode_cart_cookie(raw_token, owner_key)
     if decoded is None:
@@ -741,40 +735,25 @@ def _hydrate_cart_from_cookie(
 
 
 def _sync_cart_cookie(
-    conn: sqlite3.Connection,
+    store: MarketplaceStore,
     owner_key: str,
     cookies_out: list[tuple[str, str]],
     summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach signed CART_COOKIE reflecting owner_key's current cart."""
-    cart_summary = summary if summary is not None else _build_cart_summary(conn, owner_key)
+    cart_summary = summary if summary is not None else _build_cart_summary(store, owner_key)
     cookies_out.append((CART_COOKIE, encode_cart_cookie(owner_key, cart_summary["items"])))
     return cart_summary
 
 
-def _owner_sets(conn: sqlite3.Connection, owner_key: str) -> tuple[set[int], set[int]]:
-    wishlist_ids = {
-        int(r["product_id"])
-        for r in conn.execute("SELECT product_id FROM wishlist_items WHERE owner_key = ?", (owner_key,)).fetchall()
-    }
-    followed_sellers = {
-        int(r["seller_id"])
-        for r in conn.execute("SELECT seller_id FROM seller_follows WHERE owner_key = ?", (owner_key,)).fetchall()
-    }
+def _owner_sets(store: MarketplaceStore, owner_key: str) -> tuple[set[int], set[int]]:
+    wishlist_ids = set(store.users_orders.list_wishlist_ids(owner_key))
+    followed_sellers = store.users_orders.list_followed_seller_ids(owner_key)
     return wishlist_ids, followed_sellers
 
 
-def _serialize_order(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    items = conn.execute(
-        """
-        SELECT oi.*, u.shop_name, u.name AS seller_name, u.upi_id AS seller_upi_id
-        FROM order_items oi
-        LEFT JOIN users u ON u.id = oi.seller_id
-        WHERE oi.order_id = ?
-        ORDER BY oi.id ASC
-        """,
-        (row["id"],),
-    ).fetchall()
+def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
+    items = row.get("items") or []
     seller_buckets: dict[int, dict[str, Any]] = {}
     for it in items:
         sid = int(it["seller_id"])
@@ -782,8 +761,8 @@ def _serialize_order(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             sid,
             {
                 "seller_id": sid,
-                "shop_name": it["shop_name"] or it["seller_name"] or "TANVIR DRESSES",
-                "upi_id": it["seller_upi_id"] or "",
+                "shop_name": it.get("seller_shop_name") or it.get("seller_name") or "TANVIR DRESSES",
+                "upi_id": it.get("seller_upi_id") or "",
                 "gross_amount": 0,
             },
         )
@@ -847,18 +826,18 @@ def _serialize_order(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
     }
 
 
-def _recalculate_product_reviews(conn: sqlite3.Connection, product_id: int) -> None:
-    agg = conn.execute(
-        "SELECT COUNT(*) AS cnt, AVG(rating) AS avg_r FROM reviews WHERE product_id = ?",
-        (product_id,),
-    ).fetchone()
-    cnt = int(agg["cnt"] or 0)
+def _recalculate_product_reviews(store: MarketplaceStore, product_id: int) -> dict[str, Any] | None:
+    reviews = store.users_orders.list_reviews(product_id)
+    cnt = len(reviews)
+    existing = store.catalog.get_product(product_id)
     if cnt > 0:
-        avg_r = round(float(agg["avg_r"]), 1)
-        conn.execute(
-            "UPDATE products SET rating = ?, review_count = ?, rating_count = MAX(rating_count, ?) WHERE id = ?",
-            (avg_r, cnt, cnt, product_id),
-        )
+        avg_r = round(sum(int(rv["rating"]) for rv in reviews) / cnt, 1)
+        prev_rc = int((existing or {}).get("rating_count") or 0)
+        updated = store.catalog.update_product_review_stats(product_id, avg_r, max(prev_rc, cnt), cnt)
+        if updated and store.search is not None:
+            store.search.index_product(store.hydrate_product(updated))
+        return updated
+    return existing
 
 
 def handle_api_request(
@@ -879,21 +858,39 @@ def handle_api_request(
         return vals[0].strip() if vals else default
 
     with db_session(db_path) as conn:
-        user, owner_key, fresh_guest = resolve_identity(conn, cookie_header)
+        try:
+            store = MarketplaceStore.from_conn(conn)
+            return _dispatch_api_request(conn, store, method, path, q1, cookie_header, payload)
+        except BackendError as err:
+            raise ApiError(err.status, err.message) from err
+
+
+def _dispatch_api_request(
+    conn: sqlite3.Connection,
+    store: MarketplaceStore,
+    method: str,
+    path: str,
+    q1: Any,
+    cookie_header: str | None,
+    payload: dict[str, Any],
+) -> tuple[int, dict[str, Any], list[tuple[str, str]]]:
+    cookies_out: list[tuple[str, str]] = []
+    if True:
+        user, owner_key, fresh_guest = resolve_identity(conn, cookie_header, store=store)
         if fresh_guest:
             cookies_out.append((GUEST_COOKIE, fresh_guest))
-        cart_id_aliases = _hydrate_cart_from_cookie(conn, owner_key, cookie_header)
+        cart_id_aliases = _hydrate_cart_from_cookie(store, conn, owner_key, cookie_header)
 
         # ------------------------------------------------------------------
         # Health & Identity
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/health":
-            prod_count = conn.execute("SELECT COUNT(*) FROM products WHERE is_active = 1").fetchone()[0]
-            return 200, {"ok": True, "active_products": prod_count}, cookies_out
+            prod_count = store.catalog.count_active_products()
+            return 200, {"ok": True, "active_products": prod_count, "storage": storage_status()}, cookies_out
 
         if method == "GET" and path == "/api/me":
-            cart = _build_cart_summary(conn, owner_key)
-            wishlist_ids, followed_sellers = _owner_sets(conn, owner_key)
+            cart = _build_cart_summary(store, owner_key)
+            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
             return (
                 200,
                 {
@@ -926,56 +923,59 @@ def handle_api_request(
             shop_city = _clean_str(payload.get("shop_city") or "Surat, Gujarat", "City", required=False, max_len=80)
             upi_id = _validate_upi_id(payload.get("upi_id"), required=False) if role == "supplier" else ""
 
-            dup = conn.execute(
-                "SELECT id FROM users WHERE lower(email) = ? OR (phone IS NOT NULL AND phone != '' AND phone = ?)",
-                (email, phone),
-            ).fetchone()
-            if dup:
+            if store.users_orders.get_user_by_email(email) or (
+                phone and store.users_orders.get_user_by_phone(phone)
+            ):
                 raise ApiError(409, "An account with this email or phone already exists.")
 
-            cur = conn.execute(
-                """
-                INSERT INTO users (name, email, phone, password_hash, role, shop_name, shop_city, upi_id, shop_rating, shop_followers, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 4.5, ?, ?)
-                """,
-                (name, email, phone or None, hash_password(password), role, shop_name, shop_city, upi_id, 12 if role == "supplier" else 0, utc_iso()),
+            created_row = store.users_orders.create_user(
+                {
+                    "name": name,
+                    "email": email,
+                    "phone": phone or None,
+                    "password_hash": hash_password(password),
+                    "role": role,
+                    "shop_name": shop_name,
+                    "shop_city": shop_city,
+                    "upi_id": upi_id,
+                    "shop_rating": 4.5,
+                    "shop_followers": 12 if role == "supplier" else 0,
+                    "created_at": utc_iso(),
+                }
             )
-            new_user_id = int(cur.lastrowid)
-            merge_guest_data(conn, owner_key, new_user_id)
-            token = create_session(conn, new_user_id)
+            new_user_id = int(created_row["id"])
+            merge_guest_data(conn, owner_key, new_user_id, store=store)
+            token = create_session(conn, new_user_id, store=store)
             cookies_out.append((SESSION_COOKIE, token))
-            _sync_cart_cookie(conn, f"user:{new_user_id}", cookies_out)
+            _sync_cart_cookie(store, f"user:{new_user_id}", cookies_out)
 
-            created_user = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (new_user_id,)).fetchone())
+            created_user = serialize_user(created_row)
             return 201, {"user": created_user, "message": "Account created successfully."}, cookies_out
 
         if method == "POST" and path == "/api/auth/login":
             identifier = _clean_str(payload.get("identifier") or payload.get("email"), "Email or phone", max_len=120)
             password = _clean_str(payload.get("password"), "Password", max_len=120)
 
-            row = conn.execute(
-                "SELECT * FROM users WHERE lower(email) = ? OR phone = ?",
-                (identifier.lower(), identifier),
-            ).fetchone()
+            row = store.users_orders.get_user_by_identifier(identifier)
             if not row or not verify_password(password, row["password_hash"]):
                 raise ApiError(401, "Invalid email/phone or password.")
 
             req_cookies = parse_cookies(cookie_header)
             old_session = req_cookies.get(SESSION_COOKIE, "")
             if old_session:
-                delete_session(conn, old_session)
+                delete_session(conn, old_session, store=store)
 
             if owner_key.startswith("guest:"):
-                merge_guest_data(conn, owner_key, int(row["id"]))
+                merge_guest_data(conn, owner_key, int(row["id"]), store=store)
 
-            token = create_session(conn, int(row["id"]))
+            token = create_session(conn, int(row["id"]), store=store)
             cookies_out.append((SESSION_COOKIE, token))
-            _sync_cart_cookie(conn, f"user:{int(row['id'])}", cookies_out)
+            _sync_cart_cookie(store, f"user:{int(row['id'])}", cookies_out)
             return 200, {"user": serialize_user(row), "message": "Signed in successfully."}, cookies_out
 
         if method == "POST" and path == "/api/auth/logout":
             req_cookies = parse_cookies(cookie_header)
-            delete_session(conn, req_cookies.get(SESSION_COOKIE, ""))
+            delete_session(conn, req_cookies.get(SESSION_COOKIE, ""), store=store)
             cookies_out.append((SESSION_COOKIE, ""))
             guest_tok = req_cookies.get(GUEST_COOKIE, "")
             cookies_out.append((CART_COOKIE, encode_cart_cookie(f"guest:{guest_tok}", []) if guest_tok else ""))
@@ -987,24 +987,25 @@ def handle_api_request(
             shop_name = _clean_str(payload.get("shop_name"), "Shop name", max_len=80)
             shop_city = _clean_str(payload.get("shop_city") or "Surat, Gujarat", "City", max_len=80)
             upi_id = _validate_upi_id(payload.get("upi_id"), required=False)
-            conn.execute(
-                "UPDATE users SET role = 'supplier', shop_name = ?, shop_city = ?, upi_id = COALESCE(NULLIF(?, ''), upi_id) WHERE id = ?",
-                (shop_name, shop_city, upi_id, user["id"]),
-            )
-            updated = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone())
+            upd_fields: dict[str, Any] = {
+                "role": "supplier",
+                "shop_name": shop_name,
+                "shop_city": shop_city,
+            }
+            if upi_id:
+                upd_fields["upi_id"] = upi_id
+            updated_row = store.users_orders.update_user(user["id"], upd_fields) or user
+            updated = serialize_user(updated_row)
             return 200, {"user": updated, "message": "Supplier Hub activated!"}, cookies_out
 
         # ------------------------------------------------------------------
         # Categories & Catalog
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/categories":
-            rows = conn.execute("SELECT * FROM categories ORDER BY sort_order ASC, id ASC").fetchall()
+            rows = store.catalog.list_categories()
+            counts = store.catalog.count_products_by_category()
             cats = []
             for r in rows:
-                cnt = conn.execute(
-                    "SELECT COUNT(*) FROM products WHERE category_slug = ? AND is_active = 1",
-                    (r["slug"],),
-                ).fetchone()[0]
                 cats.append(
                     {
                         "id": int(r["id"]),
@@ -1013,104 +1014,51 @@ def handle_api_request(
                         "tagline": r["tagline"],
                         "subcategories": _json_loads(r["subcategories_json"], []),
                         "image": r["image"],
-                        "product_count": int(cnt),
+                        "product_count": int(counts.get(r["slug"], 0)),
                     }
                 )
             return 200, {"categories": cats}, cookies_out
 
         if method == "GET" and path == "/api/products":
-            wishlist_ids, followed_sellers = _owner_sets(conn, owner_key)
-            where = ["p.is_active = 1"]
-            params: list[Any] = []
-
-            search_q = q1("q")
-            if search_q:
-                like = f"%{search_q}%"
-                where.append(
-                    "(p.title LIKE ? OR p.description LIKE ? OR p.brand LIKE ? OR p.subcategory LIKE ? OR u.shop_name LIKE ?)"
-                )
-                params.extend([like, like, like, like, like])
-
+            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
+            filters: dict[str, Any] = {
+                "q": q1("q"),
+                "sort": q1("sort", "relevance"),
+                "page": _require_int(q1("page", "1"), "page", minimum=1),
+                "limit": _require_int(q1("limit", "24"), "limit", minimum=1, maximum=60),
+            }
             cat = q1("category")
             if cat and cat != "all":
-                where.append("p.category_slug = ?")
-                params.append(cat)
-
+                filters["category"] = cat
             subcat = q1("subcategory")
             if subcat:
-                where.append("p.subcategory = ?")
-                params.append(subcat)
-
+                filters["subcategory"] = subcat
             seller_id_str = q1("seller_id")
             if seller_id_str:
-                where.append("p.seller_id = ?")
-                params.append(_require_int(seller_id_str, "seller_id", minimum=1))
-
+                filters["seller_id"] = _require_int(seller_id_str, "seller_id", minimum=1)
             min_price_str = q1("min_price")
             if min_price_str:
-                where.append("p.price >= ?")
-                params.append(_require_int(min_price_str, "min_price", minimum=0))
-
+                filters["min_price"] = _require_int(min_price_str, "min_price", minimum=0)
             max_price_str = q1("max_price")
             if max_price_str:
-                where.append("p.price <= ?")
-                params.append(_require_int(max_price_str, "max_price", minimum=0))
-
+                filters["max_price"] = _require_int(max_price_str, "max_price", minimum=0)
             min_rating_str = q1("min_rating")
             if min_rating_str:
                 try:
-                    min_r = float(min_rating_str)
+                    filters["min_rating"] = float(min_rating_str)
                 except ValueError as exc:
                     raise ApiError(400, "Invalid min_rating.") from exc
-                where.append("p.rating >= ?")
-                params.append(min_r)
-
             min_discount_str = q1("min_discount")
             if min_discount_str:
-                min_d = _require_int(min_discount_str, "min_discount", minimum=0, maximum=95)
-                where.append("((p.mrp - p.price) * 100.0 / MAX(p.mrp, 1)) >= ?")
-                params.append(min_d)
-
+                filters["min_discount"] = _require_int(min_discount_str, "min_discount", minimum=0, maximum=95)
             if q1("m_trusted") in ("1", "true", "yes"):
-                where.append("p.m_trusted = 1")
+                filters["m_trusted"] = True
             if q1("free_delivery") in ("1", "true", "yes"):
-                where.append("p.free_delivery = 1")
+                filters["free_delivery"] = True
             if q1("cod") in ("1", "true", "yes"):
-                where.append("p.cod_available = 1")
+                filters["cod"] = True
 
-            sort_key = q1("sort", "relevance")
-            order_by_map = {
-                "relevance": "p.m_trusted DESC, p.rating DESC, p.rating_count DESC, p.id ASC",
-                "newest": "p.id DESC",
-                "price_asc": "p.price ASC, p.id ASC",
-                "price_desc": "p.price DESC, p.id ASC",
-                "rating": "p.rating DESC, p.rating_count DESC",
-                "discount": "((p.mrp - p.price) * 1.0 / MAX(p.mrp, 1)) DESC, p.id ASC",
-            }
-            order_sql = order_by_map.get(sort_key, order_by_map["relevance"])
-
-            where_sql = " AND ".join(where)
-            page = _require_int(q1("page", "1"), "page", minimum=1)
-            limit = _require_int(q1("limit", "24"), "limit", minimum=1, maximum=60)
-            offset = (page - 1) * limit
-
-            total = conn.execute(
-                f"SELECT COUNT(*) FROM products p JOIN users u ON u.id = p.seller_id WHERE {where_sql}",
-                params,
-            ).fetchone()[0]
-
-            rows = conn.execute(
-                f"""
-                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                FROM products p
-                JOIN users u ON u.id = p.seller_id
-                WHERE {where_sql}
-                ORDER BY {order_sql}
-                LIMIT ? OFFSET ?
-                """,
-                [*params, limit, offset],
-            ).fetchall()
-
+            rows, total = store.query_products(filters)
             products = [
                 _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
                 for r in rows
@@ -1120,8 +1068,8 @@ def handle_api_request(
                 {
                     "products": products,
                     "total": int(total),
-                    "page": page,
-                    "limit": limit,
+                    "page": filters["page"],
+                    "limit": filters["limit"],
                 },
                 cookies_out,
             )
@@ -1129,25 +1077,15 @@ def handle_api_request(
         prod_detail_match = re.fullmatch(r"/api/products/(\d+)", path)
         if method == "GET" and prod_detail_match:
             pid = int(prod_detail_match.group(1))
-            row = conn.execute(
-                """
-                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers, u.upi_id
-                FROM products p
-                JOIN users u ON u.id = p.seller_id
-                WHERE p.id = ?
-                """,
-                (pid,),
-            ).fetchone()
-            if not row:
+            prod_raw = store.catalog.get_product(pid)
+            if not prod_raw:
                 raise ApiError(404, "Product not found.")
+            row = store.hydrate_product(prod_raw)
 
-            wishlist_ids, followed_sellers = _owner_sets(conn, owner_key)
+            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
             product = _serialize_product(row, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
 
-            rev_rows = conn.execute(
-                "SELECT * FROM reviews WHERE product_id = ? ORDER BY id DESC",
-                (pid,),
-            ).fetchall()
+            rev_rows = store.users_orders.list_reviews(pid)
             reviews = [
                 {
                     "id": int(rv["id"]),
@@ -1166,21 +1104,14 @@ def handle_api_request(
             for rv in rev_rows:
                 breakdown[str(int(rv["rating"]))] += 1
 
-            rel_rows = conn.execute(
-                """
-                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                FROM products p
-                JOIN users u ON u.id = p.seller_id
-                WHERE p.category_slug = ? AND p.id != ? AND p.is_active = 1
-                ORDER BY p.rating DESC
-                LIMIT 4
-                """,
-                (row["category_slug"], pid),
-            ).fetchall()
+            rel_candidates, _ = store.query_products(
+                {"category": row["category_slug"], "sort": "rating", "limit": 6}
+            )
             related = [
                 _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
-                for r in rel_rows
-            ]
+                for r in rel_candidates
+                if int(r["id"]) != pid
+            ][:4]
 
             return (
                 200,
@@ -1196,8 +1127,7 @@ def handle_api_request(
         rev_post_match = re.fullmatch(r"/api/products/(\d+)/reviews", path)
         if method == "POST" and rev_post_match:
             pid = int(rev_post_match.group(1))
-            prod = conn.execute("SELECT id FROM products WHERE id = ?", (pid,)).fetchone()
-            if not prod:
+            if not store.catalog.get_product(pid):
                 raise ApiError(404, "Product not found.")
 
             rating = _require_int(payload.get("rating"), "Rating", minimum=1, maximum=5)
@@ -1209,29 +1139,20 @@ def handle_api_request(
             title = _clean_str(payload.get("title") or "", "Review title", required=False, max_len=100)
             comment = _clean_str(payload.get("comment"), "Review comment", max_len=800)
 
-            verified = 0
-            if user:
-                bought = conn.execute(
-                    """
-                    SELECT 1 FROM order_items oi
-                    JOIN orders o ON o.id = oi.order_id
-                    WHERE o.owner_key = ? AND oi.product_id = ?
-                    LIMIT 1
-                    """,
-                    (owner_key, pid),
-                ).fetchone()
-                verified = 1 if bought else 0
-
-            cur = conn.execute(
-                """
-                INSERT INTO reviews (product_id, user_id, reviewer_name, rating, title, comment, verified_purchase, helpful_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (pid, user["id"] if user else None, reviewer_name, rating, title, comment, verified, utc_iso()),
+            verified = 1 if (user and store.users_orders.has_user_purchased_product(owner_key, pid)) else 0
+            created = store.users_orders.create_review(
+                {
+                    "product_id": pid,
+                    "user_id": user["id"] if user else None,
+                    "reviewer_name": reviewer_name,
+                    "rating": rating,
+                    "title": title,
+                    "comment": comment,
+                    "verified_purchase": verified,
+                    "created_at": utc_iso(),
+                }
             )
-            _recalculate_product_reviews(conn, pid)
-            created = conn.execute("SELECT * FROM reviews WHERE id = ?", (cur.lastrowid,)).fetchone()
-            updated_prod = conn.execute("SELECT rating, rating_count, review_count FROM products WHERE id = ?", (pid,)).fetchone()
+            updated_prod = _recalculate_product_reviews(store, pid) or {}
 
             return (
                 201,
@@ -1247,9 +1168,9 @@ def handle_api_request(
                         "created_at": created["created_at"],
                     },
                     "product_stats": {
-                        "rating": float(updated_prod["rating"]),
-                        "rating_count": int(updated_prod["rating_count"]),
-                        "review_count": int(updated_prod["review_count"]),
+                        "rating": float(updated_prod.get("rating", 4.2)),
+                        "rating_count": int(updated_prod.get("rating_count", 0)),
+                        "review_count": int(updated_prod.get("review_count", 0)),
                     },
                 },
                 cookies_out,
@@ -1258,11 +1179,9 @@ def handle_api_request(
         rev_helpful_match = re.fullmatch(r"/api/reviews/(\d+)/helpful", path)
         if method == "POST" and rev_helpful_match:
             rid = int(rev_helpful_match.group(1))
-            row = conn.execute("SELECT id FROM reviews WHERE id = ?", (rid,)).fetchone()
-            if not row:
+            cnt = store.users_orders.increment_review_helpful(rid)
+            if cnt is None:
                 raise ApiError(404, "Review not found.")
-            conn.execute("UPDATE reviews SET helpful_count = helpful_count + 1 WHERE id = ?", (rid,))
-            cnt = conn.execute("SELECT helpful_count FROM reviews WHERE id = ?", (rid,)).fetchone()[0]
             return 200, {"helpful_count": int(cnt)}, cookies_out
 
         # ------------------------------------------------------------------
@@ -1271,65 +1190,35 @@ def handle_api_request(
         follow_match = re.fullmatch(r"/api/sellers/(\d+)/follow", path)
         if method == "POST" and follow_match:
             seller_id = int(follow_match.group(1))
-            seller = conn.execute("SELECT id, shop_followers FROM users WHERE id = ?", (seller_id,)).fetchone()
-            if not seller:
-                raise ApiError(404, "Seller not found.")
-            existing = conn.execute(
-                "SELECT 1 FROM seller_follows WHERE owner_key = ? AND seller_id = ?",
-                (owner_key, seller_id),
-            ).fetchone()
-            if existing:
-                conn.execute("DELETE FROM seller_follows WHERE owner_key = ? AND seller_id = ?", (owner_key, seller_id))
-                conn.execute("UPDATE users SET shop_followers = MAX(0, shop_followers - 1) WHERE id = ?", (seller_id,))
-                following = False
-            else:
-                conn.execute("INSERT INTO seller_follows (owner_key, seller_id) VALUES (?, ?)", (owner_key, seller_id))
-                conn.execute("UPDATE users SET shop_followers = shop_followers + 1 WHERE id = ?", (seller_id,))
-                following = True
-            followers = conn.execute("SELECT shop_followers FROM users WHERE id = ?", (seller_id,)).fetchone()[0]
+            following, followers = store.users_orders.toggle_follow_seller(owner_key, seller_id)
             return 200, {"following": following, "shop_followers": int(followers)}, cookies_out
 
         # ------------------------------------------------------------------
         # Wishlist
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/wishlist":
-            wishlist_ids, followed_sellers = _owner_sets(conn, owner_key)
-            rows = conn.execute(
-                """
-                SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                FROM wishlist_items w
-                JOIN products p ON p.id = w.product_id
-                JOIN users u ON u.id = p.seller_id
-                WHERE w.owner_key = ?
-                ORDER BY w.id DESC
-                """,
-                (owner_key,),
-            ).fetchall()
+            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
+            ordered_ids = store.users_orders.list_wishlist_ids(owner_key)
+            by_id = store.catalog.get_products_by_ids(ordered_ids)
+            sellers = store.users_orders.get_users_by_ids([int(p["seller_id"]) for p in by_id.values()])
             products = [
-                _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
-                for r in rows
+                _serialize_product(
+                    store.hydrate_product(by_id[pid], sellers),
+                    wishlist_ids=wishlist_ids,
+                    followed_sellers=followed_sellers,
+                )
+                for pid in ordered_ids
+                if pid in by_id
             ]
             return 200, {"items": products, "wishlist_ids": sorted(wishlist_ids)}, cookies_out
 
         if method == "POST" and path == "/api/wishlist/toggle":
             pid = _require_int(payload.get("product_id"), "product_id", minimum=1)
-            if not conn.execute("SELECT 1 FROM products WHERE id = ?", (pid,)).fetchone():
+            if not store.catalog.get_product(pid):
                 raise ApiError(404, "Product not found.")
-            existing = conn.execute(
-                "SELECT id FROM wishlist_items WHERE owner_key = ? AND product_id = ?",
-                (owner_key, pid),
-            ).fetchone()
-            if existing:
-                conn.execute("DELETE FROM wishlist_items WHERE id = ?", (existing["id"],))
-                wishlisted = False
-            else:
-                conn.execute(
-                    "INSERT INTO wishlist_items (owner_key, product_id, created_at) VALUES (?, ?, ?)",
-                    (owner_key, pid, utc_iso()),
-                )
-                wishlisted = True
-            wishlist_ids, _ = _owner_sets(conn, owner_key)
-            return 200, {"wishlisted": wishlisted, "wishlist_count": len(wishlist_ids), "wishlist_ids": sorted(wishlist_ids)}, cookies_out
+            wishlisted, updated_ids = store.users_orders.toggle_wishlist(owner_key, pid)
+            wishlist_set = set(updated_ids)
+            return 200, {"wishlisted": wishlisted, "wishlist_count": len(wishlist_set), "wishlist_ids": sorted(wishlist_set)}, cookies_out
 
         # ------------------------------------------------------------------
         # Cart & Coupons
@@ -1337,13 +1226,13 @@ def handle_api_request(
         if method == "GET" and path == "/api/cart":
             coupon = q1("coupon")
             pay_method = q1("payment_method", "COD")
-            return 200, _build_cart_summary(conn, owner_key, coupon_code=coupon, payment_method=pay_method), cookies_out
+            return 200, _build_cart_summary(store, owner_key, coupon_code=coupon, payment_method=pay_method), cookies_out
 
         if method == "POST" and path == "/api/cart/coupon":
             coupon = _clean_str(payload.get("coupon_code"), "Coupon code", max_len=30)
             pay_method = _clean_str(payload.get("payment_method") or "COD", "Payment method", required=False, max_len=20)
             summary = _build_cart_summary(
-                conn,
+                store,
                 owner_key,
                 coupon_code=coupon,
                 payment_method=pay_method,
@@ -1353,8 +1242,8 @@ def handle_api_request(
 
         if method == "POST" and path == "/api/cart":
             pid = _require_int(payload.get("product_id"), "product_id", minimum=1)
-            prod = conn.execute("SELECT * FROM products WHERE id = ? AND is_active = 1", (pid,)).fetchone()
-            if not prod:
+            prod = store.catalog.get_product(pid)
+            if not prod or not int(prod.get("is_active", 1)):
                 raise ApiError(404, "Product not found or currently unavailable.")
             if int(prod["stock"]) <= 0:
                 raise ApiError(400, "This product is currently out of stock.")
@@ -1367,73 +1256,75 @@ def handle_api_request(
             quantity = _require_int(payload.get("quantity", 1), "quantity", minimum=1, maximum=10)
             resell_margin = _require_int(payload.get("resell_margin", 0), "resell_margin", minimum=0, maximum=10000)
 
-            existing = conn.execute(
-                """
-                SELECT id, quantity FROM cart_items
-                WHERE owner_key = ? AND product_id = ? AND size = ? AND color = ? AND return_type = ?
-                """,
-                (owner_key, pid, size, color, return_type),
-            ).fetchone()
+            existing_items = store.state.get_cart_items(owner_key)
+            has_variant = any(
+                int(it["product_id"]) == pid
+                and it["size"] == size
+                and it["color"] == color
+                and it["return_type"] == return_type
+                for it in existing_items
+            )
+            if not has_variant and quantity > int(prod["stock"]):
+                raise ApiError(400, f"Only {prod['stock']} units available in stock.")
+
             max_allowed = min(10, int(prod["stock"]))
-
-            if existing:
-                new_qty = min(max_allowed, int(existing["quantity"]) + quantity)
-                conn.execute(
-                    "UPDATE cart_items SET quantity = ?, resell_margin = ? WHERE id = ?",
-                    (new_qty, resell_margin, existing["id"]),
-                )
-            else:
-                if quantity > int(prod["stock"]):
-                    raise ApiError(400, f"Only {prod['stock']} units available in stock.")
-                conn.execute(
-                    """
-                    INSERT INTO cart_items (owner_key, product_id, size, color, return_type, quantity, resell_margin, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (owner_key, pid, size, color, return_type, quantity, resell_margin, utc_iso()),
-                )
-
-            return 201, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
+            store.state.add_or_increment_cart_item(
+                owner_key,
+                product_id=pid,
+                size=size,
+                color=color,
+                return_type=return_type,
+                quantity=quantity,
+                resell_margin=resell_margin,
+                max_qty=max_allowed,
+            )
+            return 201, _sync_cart_cookie(store, owner_key, cookies_out), cookies_out
 
         cart_item_match = re.fullmatch(r"/api/cart/(\d+)", path)
         if method == "PATCH" and cart_item_match:
             raw_cid = int(cart_item_match.group(1))
             cid = cart_id_aliases.get(raw_cid, raw_cid)
-            row = conn.execute(
-                """
-                SELECT c.*, p.stock FROM cart_items c
-                JOIN products p ON p.id = c.product_id
-                WHERE c.id = ? AND c.owner_key = ?
-                """,
-                (cid, owner_key),
-            ).fetchone()
-            if not row:
+            current_items = store.state.get_cart_items(owner_key)
+            target_item = next((it for it in current_items if int(it["id"]) == cid), None)
+            if not target_item:
                 raise ApiError(404, "Cart item not found.")
+
+            prod = store.catalog.get_product(int(target_item["product_id"]))
+            stock_limit = int((prod or {}).get("stock") or 0)
 
             if "quantity" in payload:
                 qty = _require_int(payload["quantity"], "quantity", minimum=0, maximum=10)
                 if qty == 0:
-                    conn.execute("DELETE FROM cart_items WHERE id = ?", (cid,))
-                    return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
-                if qty > int(row["stock"]):
-                    raise ApiError(400, f"Only {row['stock']} units left in stock.")
-                conn.execute("UPDATE cart_items SET quantity = ? WHERE id = ?", (qty, cid))
+                    store.state.delete_cart_item(owner_key, cid)
+                    return 200, _sync_cart_cookie(store, owner_key, cookies_out), cookies_out
+            else:
+                qty = None
 
-            if "return_type" in payload:
-                rtype = "defect_only" if payload["return_type"] == "defect_only" else "all"
-                conn.execute("UPDATE cart_items SET return_type = ? WHERE id = ?", (rtype, cid))
-
-            if "resell_margin" in payload:
-                margin = _require_int(payload["resell_margin"], "resell_margin", minimum=0, maximum=10000)
-                conn.execute("UPDATE cart_items SET resell_margin = ? WHERE id = ?", (margin, cid))
-
-            return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
+            rtype = (
+                ("defect_only" if payload["return_type"] == "defect_only" else "all")
+                if "return_type" in payload
+                else None
+            )
+            margin = (
+                _require_int(payload["resell_margin"], "resell_margin", minimum=0, maximum=10000)
+                if "resell_margin" in payload
+                else None
+            )
+            store.state.update_cart_item(
+                owner_key,
+                cid,
+                quantity=qty,
+                return_type=rtype,
+                resell_margin=margin,
+                max_qty=stock_limit,
+            )
+            return 200, _sync_cart_cookie(store, owner_key, cookies_out), cookies_out
 
         if method == "DELETE" and cart_item_match:
             raw_cid = int(cart_item_match.group(1))
             cid = cart_id_aliases.get(raw_cid, raw_cid)
-            conn.execute("DELETE FROM cart_items WHERE id = ? AND owner_key = ?", (cid, owner_key))
-            return 200, _sync_cart_cookie(conn, owner_key, cookies_out), cookies_out
+            store.state.delete_cart_item(owner_key, cid)
+            return 200, _sync_cart_cookie(store, owner_key, cookies_out), cookies_out
 
         # ------------------------------------------------------------------
         # Addresses & Pincode Serviceability
@@ -1466,11 +1357,7 @@ def handle_api_request(
             )
 
         if method == "GET" and path == "/api/addresses":
-            rows = conn.execute(
-                "SELECT * FROM addresses WHERE owner_key = ? ORDER BY is_default DESC, id DESC",
-                (owner_key,),
-            ).fetchall()
-            return 200, {"addresses": [dict(r) for r in rows]}, cookies_out
+            return 200, {"addresses": store.users_orders.list_addresses(owner_key)}, cookies_out
 
         if method == "POST" and path == "/api/addresses":
             full_name = _clean_str(payload.get("full_name"), "Full name", max_len=80)
@@ -1488,48 +1375,47 @@ def handle_api_request(
             if not PINCODE_RE.match(pincode):
                 raise ApiError(400, "Enter a valid 6-digit Indian pincode.")
 
-            is_default = 1 if payload.get("is_default", True) else 0
-            if is_default:
-                conn.execute("UPDATE addresses SET is_default = 0 WHERE owner_key = ?", (owner_key,))
-
-            cur = conn.execute(
-                """
-                INSERT INTO addresses (
-                    owner_key, full_name, phone, house, street, landmark,
-                    pincode, city, state, address_type, is_default, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (owner_key, full_name, phone, house, street, landmark, pincode, city, state, addr_type, is_default, utc_iso()),
+            created = store.users_orders.create_address(
+                owner_key,
+                {
+                    "full_name": full_name,
+                    "phone": phone,
+                    "house": house,
+                    "street": street,
+                    "landmark": landmark,
+                    "pincode": pincode,
+                    "city": city,
+                    "state": state,
+                    "address_type": addr_type,
+                    "is_default": bool(payload.get("is_default", True)),
+                    "created_at": utc_iso(),
+                },
             )
-            created = conn.execute("SELECT * FROM addresses WHERE id = ?", (cur.lastrowid,)).fetchone()
-            return 201, {"address": dict(created)}, cookies_out
+            return 201, {"address": created}, cookies_out
 
         addr_match = re.fullmatch(r"/api/addresses/(\d+)", path)
         if method == "PATCH" and addr_match:
             aid = int(addr_match.group(1))
-            row = conn.execute("SELECT * FROM addresses WHERE id = ? AND owner_key = ?", (aid, owner_key)).fetchone()
-            if not row:
+            updated = store.users_orders.update_address(
+                owner_key,
+                aid,
+                {"is_default": 1} if payload.get("is_default") else {},
+            )
+            if not updated:
                 raise ApiError(404, "Address not found.")
-            if payload.get("is_default"):
-                conn.execute("UPDATE addresses SET is_default = 0 WHERE owner_key = ?", (owner_key,))
-                conn.execute("UPDATE addresses SET is_default = 1 WHERE id = ?", (aid,))
-            updated = conn.execute("SELECT * FROM addresses WHERE id = ?", (aid,)).fetchone()
-            return 200, {"address": dict(updated)}, cookies_out
+            return 200, {"address": updated}, cookies_out
 
         if method == "DELETE" and addr_match:
             aid = int(addr_match.group(1))
-            conn.execute("DELETE FROM addresses WHERE id = ? AND owner_key = ?", (aid, owner_key))
+            store.users_orders.delete_address(owner_key, aid)
             return 200, {"ok": True}, cookies_out
 
         # ------------------------------------------------------------------
         # Orders & Checkout
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/orders":
-            rows = conn.execute(
-                "SELECT * FROM orders WHERE owner_key = ? ORDER BY id DESC",
-                (owner_key,),
-            ).fetchall()
-            return 200, {"orders": [_serialize_order(conn, r) for r in rows]}, cookies_out
+            rows = store.users_orders.list_orders_for_owner(owner_key)
+            return 200, {"orders": [_serialize_order(r) for r in rows]}, cookies_out
 
         if method == "POST" and path == "/api/orders":
             pay_method = str(payload.get("payment_method") or "COD").upper()
@@ -1538,7 +1424,7 @@ def handle_api_request(
 
             coupon_code = str(payload.get("coupon_code") or "").strip()
             cart_summary = _build_cart_summary(
-                conn,
+                store,
                 owner_key,
                 coupon_code=coupon_code,
                 payment_method=pay_method,
@@ -1550,10 +1436,10 @@ def handle_api_request(
             # Resolve or validate address
             address_id = payload.get("address_id")
             if address_id:
-                addr_row = conn.execute(
-                    "SELECT * FROM addresses WHERE id = ? AND owner_key = ?",
-                    (_require_int(address_id, "address_id", minimum=1), owner_key),
-                ).fetchone()
+                addr_row = store.users_orders.get_address(
+                    owner_key,
+                    _require_int(address_id, "address_id", minimum=1),
+                )
                 if not addr_row:
                     raise ApiError(404, "Selected delivery address not found.")
                 shipping_addr = {
@@ -1586,21 +1472,13 @@ def handle_api_request(
                     raise ApiError(400, "Pincode must be a valid 6-digit Indian pincode.")
 
             # Verify stock for every item before committing
-            cart_db_items = conn.execute(
-                """
-                SELECT c.*, p.seller_id, p.title, p.code, p.stock, p.is_active
-                FROM cart_items c
-                JOIN products p ON p.id = c.product_id
-                WHERE c.owner_key = ?
-                """,
-                (owner_key,),
-            ).fetchall()
-
-            for it in cart_db_items:
-                if not it["is_active"]:
+            prods_by_id = store.catalog.get_products_by_ids([int(it["product_id"]) for it in cart_summary["items"]])
+            for it in cart_summary["items"]:
+                prod = prods_by_id.get(int(it["product_id"]))
+                if not prod or not int(prod.get("is_active", 1)):
                     raise ApiError(400, f"'{it['title']}' is no longer available.")
-                if int(it["stock"]) < int(it["quantity"]):
-                    raise ApiError(400, f"Insufficient stock for '{it['title']}' (only {it['stock']} left).")
+                if int(prod["stock"]) < int(it["quantity"]):
+                    raise ApiError(400, f"Insufficient stock for '{it['title']}' (only {prod['stock']} left).")
 
             resell_mode = bool(payload.get("is_resell")) or cart_summary["resell_margin_total"] > 0
             extra_margin = _require_int(payload.get("extra_resell_margin", 0), "extra_resell_margin", minimum=0, maximum=10000)
@@ -1612,127 +1490,112 @@ def handle_api_request(
                     names = ", ".join(missing_sellers) or "Seller"
                     raise ApiError(400, f"Online UPI is unavailable until {names} sets a UPI ID in Supplier Studio. Please select COD or Card.")
 
-            order_num = f"TD-{100000 + secrets.randbelow(900000)}"
-            now_iso = utc_iso()
-            pin_first = shipping_addr["pincode"][0]
-            _, eta_days = PINCODE_REGIONS.get(pin_first, ("India", 4))
-            est_date = (datetime.now(timezone.utc) + timedelta(days=eta_days)).strftime("%a, %d %b %Y")
-            payment_status = "Pending UPI" if pay_method == "UPI" else ("Pending COD" if pay_method == "COD" else "Paid")
+            # Deduct stock atomically per item with rollback if a concurrent check fails
+            deducted: list[tuple[int, int]] = []
+            try:
+                for item in cart_summary["items"]:
+                    ok = store.catalog.adjust_product_stock(int(item["product_id"]), -int(item["quantity"]))
+                    if not ok:
+                        raise ApiError(400, f"Insufficient stock for '{item['title']}'.")
+                    deducted.append((int(item["product_id"]), int(item["quantity"])))
 
-            tracking_steps = [
-                {"step": "Placed", "time": now_iso, "note": "Order placed & confirmed"},
-            ]
+                order_num = f"TD-{100000 + secrets.randbelow(900000)}"
+                now_iso = utc_iso()
+                pin_first = shipping_addr["pincode"][0]
+                _, eta_days = PINCODE_REGIONS.get(pin_first, ("India", 4))
+                est_date = (datetime.now(timezone.utc) + timedelta(days=eta_days)).strftime("%a, %d %b %Y")
+                payment_status = "Pending UPI" if pay_method == "UPI" else ("Pending COD" if pay_method == "COD" else "Paid")
+                tracking_steps = [
+                    {"step": "Placed", "time": now_iso, "note": "Order placed & confirmed"},
+                ]
 
-            cur = conn.execute(
-                """
-                INSERT INTO orders (
-                    order_number, owner_key, user_id, customer_name, customer_phone,
-                    shipping_address_json, payment_method, payment_status, coupon_code,
-                    subtotal, product_discount, return_type_discount, coupon_discount,
-                    upi_discount, delivery_fee, is_resell, resell_margin_total,
-                    total_payable, status, tracking_steps_json, estimated_delivery, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Placed', ?, ?, ?)
-                """,
-                (
-                    order_num,
-                    owner_key,
-                    user["id"] if user else None,
-                    shipping_addr["full_name"],
-                    shipping_addr["phone"],
-                    json.dumps(shipping_addr),
-                    pay_method,
-                    payment_status,
-                    cart_summary["coupon_code"],
-                    cart_summary["subtotal"],
-                    cart_summary["product_discount"],
-                    cart_summary["return_type_discount"],
-                    cart_summary["coupon_discount"],
-                    cart_summary["upi_discount"],
-                    cart_summary["delivery_fee"],
-                    1 if resell_mode else 0,
-                    total_margin,
-                    cart_summary["total_payable"],
-                    json.dumps(tracking_steps),
-                    est_date,
-                    now_iso,
-                ),
-            )
-            order_id = int(cur.lastrowid)
+                order_payload = {
+                    "order_number": order_num,
+                    "owner_key": owner_key,
+                    "user_id": user["id"] if user else None,
+                    "customer_name": shipping_addr["full_name"],
+                    "customer_phone": shipping_addr["phone"],
+                    "shipping_address_json": json.dumps(shipping_addr),
+                    "payment_method": pay_method,
+                    "payment_status": payment_status,
+                    "coupon_code": cart_summary["coupon_code"],
+                    "subtotal": cart_summary["subtotal"],
+                    "product_discount": cart_summary["product_discount"],
+                    "return_type_discount": cart_summary["return_type_discount"],
+                    "coupon_discount": cart_summary["coupon_discount"],
+                    "upi_discount": cart_summary["upi_discount"],
+                    "delivery_fee": cart_summary["delivery_fee"],
+                    "is_resell": 1 if resell_mode else 0,
+                    "resell_margin_total": total_margin,
+                    "total_payable": cart_summary["total_payable"],
+                    "status": "Placed",
+                    "tracking_steps_json": json.dumps(tracking_steps),
+                    "estimated_delivery": est_date,
+                    "created_at": now_iso,
+                }
+                order_items_payload = [
+                    {
+                        "product_id": item["product_id"],
+                        "seller_id": item["seller_id"],
+                        "product_title": item["title"],
+                        "product_code": item["code"],
+                        "product_image": item["image"],
+                        "size": item["size"],
+                        "color": item["color"],
+                        "return_type": item["return_type"],
+                        "quantity": item["quantity"],
+                        "unit_price": item["unit_price"],
+                        "unit_mrp": item["unit_mrp"],
+                        "unit_effective_price": item["unit_effective_price"],
+                        "unit_resell_margin": item["resell_margin"],
+                        "line_total": item["line_total"],
+                        "item_status": "Placed",
+                    }
+                    for item in cart_summary["items"]
+                ]
+                created_order = store.users_orders.create_order(order_payload, order_items_payload)
+            except Exception:
+                for pid_d, qty_d in deducted:
+                    store.catalog.adjust_product_stock(pid_d, qty_d)
+                raise
 
-            seller_by_prod = {int(r["product_id"]): int(r["seller_id"]) for r in cart_db_items}
-            for item in cart_summary["items"]:
-                conn.execute(
-                    """
-                    INSERT INTO order_items (
-                        order_id, product_id, seller_id, product_title, product_code,
-                        product_image, size, color, return_type, quantity,
-                        unit_price, unit_mrp, unit_effective_price, unit_resell_margin,
-                        line_total, item_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Placed')
-                    """,
-                    (
-                        order_id,
-                        item["product_id"],
-                        seller_by_prod[item["product_id"]],
-                        item["title"],
-                        item["code"],
-                        item["image"],
-                        item["size"],
-                        item["color"],
-                        item["return_type"],
-                        item["quantity"],
-                        item["unit_price"],
-                        item["unit_mrp"],
-                        item["unit_effective_price"],
-                        item["resell_margin"],
-                        item["line_total"],
-                    ),
-                )
-                conn.execute(
-                    "UPDATE products SET stock = stock - ? WHERE id = ?",
-                    (item["quantity"], item["product_id"]),
-                )
-
-            conn.execute("DELETE FROM cart_items WHERE owner_key = ?", (owner_key,))
+            store.state.clear_cart(owner_key)
             cookies_out.append((CART_COOKIE, encode_cart_cookie(owner_key, [])))
-            order_row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-            return 201, {"order": _serialize_order(conn, order_row)}, cookies_out
+            return 201, {"order": _serialize_order(created_order)}, cookies_out
 
         order_detail_match = re.fullmatch(r"/api/orders/(\d+)", path)
         if method == "GET" and order_detail_match:
             oid = int(order_detail_match.group(1))
-            row = conn.execute("SELECT * FROM orders WHERE id = ? AND owner_key = ?", (oid, owner_key)).fetchone()
+            row = store.users_orders.get_order(oid, owner_key=owner_key)
             if not row:
                 raise ApiError(404, "Order not found.")
-            return 200, {"order": _serialize_order(conn, row)}, cookies_out
+            return 200, {"order": _serialize_order(row)}, cookies_out
 
         order_cancel_match = re.fullmatch(r"/api/orders/(\d+)/cancel", path)
         if method == "POST" and order_cancel_match:
             oid = int(order_cancel_match.group(1))
-            row = conn.execute("SELECT * FROM orders WHERE id = ? AND owner_key = ?", (oid, owner_key)).fetchone()
+            row = store.users_orders.get_order(oid, owner_key=owner_key)
             if not row:
                 raise ApiError(404, "Order not found.")
             if row["status"] in ("Shipped", "Delivered", "Cancelled"):
                 raise ApiError(400, f"Order cannot be cancelled once it is {row['status']}.")
 
-            items = conn.execute("SELECT product_id, quantity FROM order_items WHERE order_id = ?", (oid,)).fetchall()
-            for it in items:
-                conn.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (it["quantity"], it["product_id"]))
+            for it in row.get("items") or []:
+                store.catalog.adjust_product_stock(int(it["product_id"]), int(it["quantity"]))
 
             tracking = _json_loads(row["tracking_steps_json"], [])
             tracking.append({"step": "Cancelled", "time": utc_iso(), "note": "Cancelled by customer"})
-            conn.execute(
-                "UPDATE orders SET status = 'Cancelled', tracking_steps_json = ? WHERE id = ?",
-                (json.dumps(tracking), oid),
+            updated = store.users_orders.update_order(
+                oid,
+                {"status": "Cancelled", "tracking_steps_json": json.dumps(tracking)},
+                sync_item_status="Cancelled",
             )
-            conn.execute("UPDATE order_items SET item_status = 'Cancelled' WHERE order_id = ?", (oid,))
-            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
-            return 200, {"order": _serialize_order(conn, updated)}, cookies_out
+            return 200, {"order": _serialize_order(updated or row)}, cookies_out
 
         order_confirm_match = re.fullmatch(r"/api/orders/(\d+)/confirm-payment", path)
         if method == "POST" and order_confirm_match:
             oid = int(order_confirm_match.group(1))
-            row = conn.execute("SELECT * FROM orders WHERE id = ? AND owner_key = ?", (oid, owner_key)).fetchone()
+            row = store.users_orders.get_order(oid, owner_key=owner_key)
             if not row:
                 raise ApiError(404, "Order not found.")
             if row["status"] == "Cancelled":
@@ -1740,12 +1603,11 @@ def handle_api_request(
             tracking = _json_loads(row["tracking_steps_json"], [])
             if row["payment_status"] != "Paid":
                 tracking.append({"step": row["status"], "time": utc_iso(), "note": "UPI payment confirmed by customer"})
-            conn.execute(
-                "UPDATE orders SET payment_status = 'Paid', tracking_steps_json = ? WHERE id = ?",
-                (json.dumps(tracking), oid),
+            updated = store.users_orders.update_order(
+                oid,
+                {"payment_status": "Paid", "tracking_steps_json": json.dumps(tracking)},
             )
-            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
-            return 200, {"order": _serialize_order(conn, updated)}, cookies_out
+            return 200, {"order": _serialize_order(updated or row)}, cookies_out
 
         # ------------------------------------------------------------------
         # Supplier Hub
@@ -1757,30 +1619,22 @@ def handle_api_request(
                 raise ApiError(403, "Supplier access required. Activate Supplier Hub in your account.")
 
             if method == "GET" and path == "/api/supplier/dashboard":
-                prod_rows = conn.execute(
-                    """
-                    SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                    FROM products p
-                    JOIN users u ON u.id = p.seller_id
-                    WHERE p.seller_id = ?
-                    ORDER BY p.id DESC
-                    """,
-                    (user["id"],),
-                ).fetchall()
-                products = [_serialize_product(r) for r in prod_rows]
+                seller_dict = {
+                    "id": user["id"],
+                    "name": user["name"],
+                    "shop_name": user["shop_name"],
+                    "shop_city": user["shop_city"],
+                    "shop_rating": user["shop_rating"],
+                    "shop_followers": user["shop_followers"],
+                    "upi_id": user.get("upi_id", ""),
+                }
+                prod_rows = store.catalog.list_seller_products(user["id"])
+                products = [
+                    _serialize_product(store.hydrate_product(r, {user["id"]: seller_dict}))
+                    for r in prod_rows
+                ]
 
-                order_rows = conn.execute(
-                    """
-                    SELECT oi.*, o.order_number, o.customer_name, o.customer_phone,
-                           o.shipping_address_json, o.payment_method, o.created_at
-                    FROM order_items oi
-                    JOIN orders o ON o.id = oi.order_id
-                    WHERE oi.seller_id = ?
-                    ORDER BY oi.id DESC
-                    """,
-                    (user["id"],),
-                ).fetchall()
-
+                order_rows = store.users_orders.list_supplier_order_rows(user["id"])
                 seller_orders = [
                     {
                         "id": int(r["id"]),
@@ -1849,11 +1703,12 @@ def handle_api_request(
                 upi_id = _validate_upi_id(payload.get("upi_id"), required=False)
                 shop_name = _clean_str(payload.get("shop_name", user["shop_name"] or user["name"]), "Shop name", max_len=80)
                 shop_city = _clean_str(payload.get("shop_city", user["shop_city"] or "Surat, Gujarat"), "City", max_len=80)
-                conn.execute(
-                    "UPDATE users SET upi_id = ?, shop_name = ?, shop_city = ? WHERE id = ?",
-                    (upi_id, shop_name, shop_city, user["id"]),
-                )
-                updated_user = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone())
+                updated_row = store.users_orders.update_user(
+                    user["id"],
+                    {"upi_id": upi_id, "shop_name": shop_name, "shop_city": shop_city},
+                ) or user
+                store.reindex_seller_products(updated_row)
+                updated_user = serialize_user(updated_row)
                 preview_qr = None
                 if upi_id:
                     sample_uri = build_upi_uri(
@@ -1888,15 +1743,23 @@ def handle_api_request(
                 if len(raw_bytes) > MAX_UPLOAD_BYTES:
                     raise ApiError(400, "Image size must be under 2 MB.")
 
-                UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
                 safe_name = f"prod-{user['id']}-{secrets.token_hex(6)}{ext}"
-                (UPLOAD_DIR / safe_name).write_bytes(raw_bytes)
+                if store.catalog.backend_name == "mongodb":
+                    ctype, _ = mimetypes.guess_type(safe_name)
+                    if ext == ".svg":
+                        ctype = "image/svg+xml"
+                    elif not ctype:
+                        ctype = "image/png"
+                    store.catalog.save_uploaded_image(safe_name, ctype, raw_bytes)
+                else:
+                    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                    (UPLOAD_DIR / safe_name).write_bytes(raw_bytes)
                 return 201, {"url": f"/static/uploads/{safe_name}"}, cookies_out
 
             if method == "POST" and path == "/api/supplier/products":
                 title = _clean_str(payload.get("title"), "Product title", max_len=140)
                 category_slug = _clean_str(payload.get("category_slug"), "Category", max_len=60)
-                if not conn.execute("SELECT 1 FROM categories WHERE slug = ?", (category_slug,)).fetchone():
+                if not store.catalog.category_exists(category_slug):
                     raise ApiError(400, "Selected category does not exist.")
                 subcategory = _clean_str(payload.get("subcategory") or "General", "Subcategory", max_len=60)
                 description = _clean_str(payload.get("description"), "Description", max_len=1500)
@@ -1931,60 +1794,53 @@ def handle_api_request(
                     images = ["/api/placeholder/product-default.svg"]
 
                 code = f"TD-{2000 + secrets.randbelow(7999)}"
-                while conn.execute("SELECT 1 FROM products WHERE code = ?", (code,)).fetchone():
+                while store.catalog.product_code_exists(code):
                     code = f"TD-{2000 + secrets.randbelow(7999)}"
 
-                cur = conn.execute(
-                    """
-                    INSERT INTO products (
-                        code, seller_id, title, category_slug, subcategory, description,
-                        price, mrp, wrong_defect_discount, rating, rating_count, review_count,
-                        stock, sizes_json, colors_json, fabric, brand, images_json,
-                        free_delivery, cod_available, m_trusted, dispatch_days, country_of_origin,
-                        is_active, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 4.5, 1, 0, ?, ?, ?, ?, ?, ?, 1, 1, 1, 2, 'India', 1, ?)
-                    """,
-                    (
-                        code,
-                        user["id"],
-                        title,
-                        category_slug,
-                        subcategory,
-                        description,
-                        price,
-                        mrp,
-                        defect_disc,
-                        stock,
-                        json.dumps(sizes),
-                        json.dumps(colors),
-                        fabric,
-                        brand,
-                        json.dumps(images),
-                        utc_iso(),
-                    ),
+                created_raw = store.catalog.create_product(
+                    {
+                        "code": code,
+                        "seller_id": user["id"],
+                        "title": title,
+                        "category_slug": category_slug,
+                        "subcategory": subcategory,
+                        "description": description,
+                        "price": price,
+                        "mrp": mrp,
+                        "wrong_defect_discount": defect_disc,
+                        "rating": 4.5,
+                        "rating_count": 1,
+                        "review_count": 0,
+                        "stock": stock,
+                        "sizes_json": json.dumps(sizes),
+                        "colors_json": json.dumps(colors),
+                        "fabric": fabric,
+                        "brand": brand,
+                        "images_json": json.dumps(images),
+                        "free_delivery": 1,
+                        "cod_available": 1,
+                        "m_trusted": 1,
+                        "dispatch_days": 2,
+                        "country_of_origin": "India",
+                        "is_active": 1,
+                        "created_at": utc_iso(),
+                    }
                 )
-                row = conn.execute(
-                    """
-                    SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                    FROM products p JOIN users u ON u.id = p.seller_id WHERE p.id = ?
-                    """,
-                    (cur.lastrowid,),
-                ).fetchone()
-                return 201, {"product": _serialize_product(row)}, cookies_out
+                hydrated = store.hydrate_product(created_raw, {user["id"]: user})
+                if store.search is not None:
+                    store.search.index_product(hydrated, user)
+                return 201, {"product": _serialize_product(hydrated)}, cookies_out
 
             sup_prod_match = re.fullmatch(r"/api/supplier/products/(\d+)", path)
             if method == "PATCH" and sup_prod_match:
                 pid = int(sup_prod_match.group(1))
-                existing = conn.execute(
-                    "SELECT * FROM products WHERE id = ? AND seller_id = ?",
-                    (pid, user["id"]),
-                ).fetchone()
-                if not existing:
+                existing = store.catalog.get_product(pid)
+                if not existing or int(existing["seller_id"]) != int(user["id"]):
                     raise ApiError(404, "Product not found in your catalog.")
 
                 title = _clean_str(payload.get("title", existing["title"]), "Product title", max_len=140)
                 category_slug = _clean_str(payload.get("category_slug", existing["category_slug"]), "Category", max_len=60)
-                if not conn.execute("SELECT 1 FROM categories WHERE slug = ?", (category_slug,)).fetchone():
+                if not store.catalog.category_exists(category_slug):
                     raise ApiError(400, "Selected category does not exist.")
                 subcategory = _clean_str(payload.get("subcategory", existing["subcategory"]), "Subcategory", max_len=60)
                 price = _require_int(payload.get("price", existing["price"]), "Price", minimum=49, maximum=250000)
@@ -1992,47 +1848,44 @@ def handle_api_request(
                 stock = _require_int(payload.get("stock", existing["stock"]), "Stock", minimum=0, maximum=10000)
                 is_active = 1 if payload.get("is_active", bool(existing["is_active"])) else 0
 
-                conn.execute(
-                    "UPDATE products SET title = ?, category_slug = ?, subcategory = ?, price = ?, mrp = ?, stock = ?, is_active = ? WHERE id = ?",
-                    (title, category_slug, subcategory, price, mrp, stock, is_active, pid),
+                updated_raw = store.catalog.update_product(
+                    pid,
+                    user["id"],
+                    {
+                        "title": title,
+                        "category_slug": category_slug,
+                        "subcategory": subcategory,
+                        "price": price,
+                        "mrp": mrp,
+                        "stock": stock,
+                        "is_active": is_active,
+                    },
                 )
-                updated = conn.execute(
-                    """
-                    SELECT p.*, u.name AS seller_name, u.shop_name, u.shop_city, u.shop_rating, u.shop_followers
-                    FROM products p JOIN users u ON u.id = p.seller_id WHERE p.id = ?
-                    """,
-                    (pid,),
-                ).fetchone()
-                return 200, {"product": _serialize_product(updated)}, cookies_out
+                hydrated = store.hydrate_product(updated_raw or existing, {user["id"]: user})
+                if store.search is not None:
+                    store.search.index_product(hydrated, user)
+                return 200, {"product": _serialize_product(hydrated)}, cookies_out
 
             if method == "DELETE" and sup_prod_match:
                 pid = int(sup_prod_match.group(1))
-                existing = conn.execute(
-                    "SELECT id FROM products WHERE id = ? AND seller_id = ?",
-                    (pid, user["id"]),
-                ).fetchone()
-                if not existing:
+                existing = store.catalog.get_product(pid)
+                if not existing or int(existing["seller_id"]) != int(user["id"]):
                     raise ApiError(404, "Product not found in your catalog.")
 
-                has_orders = conn.execute("SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (pid,)).fetchone()
-                if has_orders:
-                    conn.execute("UPDATE products SET is_active = 0 WHERE id = ?", (pid,))
+                if store.users_orders.has_orders_for_product(pid):
+                    archived = store.catalog.update_product(pid, user["id"], {"is_active": 0})
+                    if archived and store.search is not None:
+                        store.search.index_product(archived, user)
                     return 200, {"archived": True, "deleted": False}, cookies_out
-                conn.execute("DELETE FROM products WHERE id = ?", (pid,))
+                store.catalog.delete_product(pid, user["id"])
+                if store.search is not None:
+                    store.search.delete_product(pid)
                 return 200, {"archived": False, "deleted": True}, cookies_out
 
             sup_order_match = re.fullmatch(r"/api/supplier/orders/(\d+)/status", path)
             if method == "PATCH" and sup_order_match:
                 item_id = int(sup_order_match.group(1))
-                item = conn.execute(
-                    """
-                    SELECT oi.*, o.status AS order_status, o.tracking_steps_json
-                    FROM order_items oi
-                    JOIN orders o ON o.id = oi.order_id
-                    WHERE oi.id = ? AND oi.seller_id = ?
-                    """,
-                    (item_id, user["id"]),
-                ).fetchone()
+                item = store.users_orders.get_order_item_for_seller(item_id, user["id"])
                 if not item:
                     raise ApiError(404, "Order item not found for this supplier.")
                 if item["item_status"] == "Cancelled":
@@ -2042,7 +1895,6 @@ def handle_api_request(
                 if new_status not in ORDER_STATUS_FLOW:
                     raise ApiError(400, f"Status must be one of: {', '.join(ORDER_STATUS_FLOW)}.")
 
-                conn.execute("UPDATE order_items SET item_status = ? WHERE id = ?", (new_status, item_id))
                 tracking = _json_loads(item["tracking_steps_json"], [])
                 if not any(t.get("step") == new_status for t in tracking):
                     note_map = {
@@ -2053,11 +1905,13 @@ def handle_api_request(
                     }
                     tracking.append({"step": new_status, "time": utc_iso(), "note": note_map[new_status]})
 
-                pay_status_sql = ", payment_status = 'Paid'" if new_status == "Delivered" else ""
-                conn.execute(
-                    f"UPDATE orders SET status = ?, tracking_steps_json = ?{pay_status_sql} WHERE id = ?",
-                    (new_status, json.dumps(tracking), item["order_id"]),
-                )
+                order_fields: dict[str, Any] = {
+                    "status": new_status,
+                    "tracking_steps_json": json.dumps(tracking),
+                }
+                if new_status == "Delivered":
+                    order_fields["payment_status"] = "Paid"
+                store.users_orders.update_order_item_and_parent(item_id, int(item["order_id"]), new_status, order_fields)
                 return 200, {"item_status": new_status, "order_id": int(item["order_id"])}, cookies_out
 
         raise ApiError(404, f"Endpoint not found: {method} {path}")

@@ -62,6 +62,8 @@ class HttpClient:
 class TanvirDressesEndToEndTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls._prev_force_sqlite = os.environ.get("TANVIR_FORCE_SQLITE")
+        os.environ["TANVIR_FORCE_SQLITE"] = "1"
         cls._tmp_dir = tempfile.TemporaryDirectory()
         cls.db_path = Path(cls._tmp_dir.name) / "test_tanvir_dresses.db"
         cls.server = create_server(host="127.0.0.1", port=0, db_path=cls.db_path)
@@ -77,6 +79,10 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         for path in cls.created_uploads:
             path.unlink(missing_ok=True)
         cls._tmp_dir.cleanup()
+        if cls._prev_force_sqlite is None:
+            os.environ.pop("TANVIR_FORCE_SQLITE", None)
+        else:
+            os.environ["TANVIR_FORCE_SQLITE"] = cls._prev_force_sqlite
 
     def _register_user(
         self,
@@ -773,6 +779,474 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         st, confirmed = buyer.request("POST", f"/api/orders/{order['id']}/confirm-payment", {})
         self.assertEqual(st, 200)
         self.assertEqual(confirmed["order"]["payment_status"], "Paid")
+
+
+# ---------------------------------------------------------------------------
+# In-memory protocol fakes for external cloud service integration tests
+# ---------------------------------------------------------------------------
+
+
+class _FakeMongoCollection:
+    def __init__(self) -> None:
+        self.docs: list[dict] = []
+
+    @staticmethod
+    def _matches(doc: dict, query: dict) -> bool:
+        for key, expected in query.items():
+            val = doc.get(key)
+            if isinstance(expected, dict):
+                if "$in" in expected and val not in expected["$in"]:
+                    return False
+                if "$gte" in expected and (val is None or val < expected["$gte"]):
+                    return False
+            elif val != expected:
+                return False
+        return True
+
+    def find(self, query: dict | None = None, projection: dict | None = None) -> list[dict]:
+        q = query or {}
+        out = [dict(d) for d in self.docs if self._matches(d, q)]
+        if projection:
+            keep = {k for k, v in projection.items() if v}
+            out = [{k: d[k] for k in keep if k in d} for d in out]
+        return out
+
+    def find_one(self, query: dict) -> dict | None:
+        for d in self.docs:
+            if self._matches(d, query):
+                return dict(d)
+        return None
+
+    def insert_one(self, doc: dict) -> None:
+        self.docs.append(dict(doc))
+
+    def update_one(self, query: dict, update: dict, upsert: bool = False):
+        matched = 0
+        for d in self.docs:
+            if self._matches(d, query):
+                matched += 1
+                if "$set" in update:
+                    d.update(update["$set"])
+                if "$inc" in update:
+                    for k, delta in update["$inc"].items():
+                        d[k] = (d.get(k) or 0) + delta
+                break
+        if matched == 0 and upsert:
+            new_doc = dict(query)
+            if "$setOnInsert" in update:
+                new_doc.update(update["$setOnInsert"])
+            if "$set" in update:
+                new_doc.update(update["$set"])
+            if "$inc" in update:
+                for k, delta in update["$inc"].items():
+                    new_doc[k] = (new_doc.get(k) or 0) + delta
+            self.docs.append(new_doc)
+        return type("_UpdateResult", (), {"matched_count": matched})()
+
+    def delete_one(self, query: dict):
+        for idx, d in enumerate(self.docs):
+            if self._matches(d, query):
+                del self.docs[idx]
+                return type("_DeleteResult", (), {"deleted_count": 1})()
+        return type("_DeleteResult", (), {"deleted_count": 0})()
+
+    def find_one_and_update(self, query: dict, update: dict, upsert: bool = False, **_kwargs) -> dict:
+        self.update_one(query, update, upsert=upsert)
+        return self.find_one(query) or {}
+
+
+class _FakeMongoDB:
+    def __init__(self) -> None:
+        self.collections: dict[str, _FakeMongoCollection] = {}
+
+    def __getitem__(self, name: str) -> _FakeMongoCollection:
+        return self.collections.setdefault(name, _FakeMongoCollection())
+
+
+class _FakeSupabaseRest:
+    def __init__(self) -> None:
+        self.tables: dict[str, list[dict]] = {
+            t: []
+            for t in (
+                "users",
+                "sessions",
+                "addresses",
+                "wishlist_items",
+                "seller_follows",
+                "reviews",
+                "orders",
+                "order_items",
+            )
+        }
+        self.seq: dict[str, int] = {t: 0 for t in self.tables}
+        self.recorded_headers: list[dict[str, str]] = []
+
+    @staticmethod
+    def _filter_match(row: dict, key: str, expr: str) -> bool:
+        val = row.get(key)
+        if expr.startswith("eq."):
+            target = expr[3:]
+            if isinstance(val, int):
+                return str(val) == target
+            return str(val or "") == target
+        if expr.startswith("neq."):
+            return str(val or "") != expr[4:]
+        if expr.startswith("in.(") and expr.endswith(")"):
+            items = [x for x in expr[4:-1].split(",") if x != ""]
+            return str(val) in items
+        return True
+
+    def handle(self, method: str, url: str, headers: dict, body: bytes | None, _timeout: float):
+        self.recorded_headers.append(dict(headers))
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit(url)
+        table = parsed.path.rsplit("/rest/v1/", 1)[-1]
+        if table not in self.tables:
+            return 404, json.dumps({"code": "PGRST205", "message": "Could not find the table"}).encode("utf-8")
+
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        rows = self.tables[table]
+
+        def matched_indices() -> list[int]:
+            out = []
+            for idx, r in enumerate(rows):
+                ok = True
+                for k, vals in qs.items():
+                    if k in {"select", "order", "limit"}:
+                        continue
+                    for v in vals:
+                        if not self._filter_match(r, k, v):
+                            ok = False
+                            break
+                if ok:
+                    out.append(idx)
+            return out
+
+        if method == "GET":
+            res = [dict(rows[i]) for i in matched_indices()]
+            if "order" in qs:
+                for order_spec in reversed(qs["order"][0].split(",")):
+                    col, _, direction = order_spec.partition(".")
+                    res.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=(direction == "desc"))
+            if "limit" in qs:
+                res = res[: int(qs["limit"][0])]
+            return 200, json.dumps(res).encode("utf-8")
+
+        payload = json.loads(body.decode("utf-8")) if body else None
+        if method == "POST":
+            entries = payload if isinstance(payload, list) else [payload]
+            created = []
+            for item in entries:
+                row = dict(item)
+                if table == "users" and row.get("email") and any(r.get("email") == row["email"] for r in rows):
+                    return 409, json.dumps({"code": "23505", "message": "duplicate key"}).encode("utf-8")
+                if "id" not in row and table != "sessions":
+                    self.seq[table] += 1
+                    row["id"] = self.seq[table]
+                rows.append(row)
+                created.append(dict(row))
+            return 201, json.dumps(created).encode("utf-8")
+
+        if method == "PATCH":
+            updated = []
+            for i in matched_indices():
+                rows[i].update(payload or {})
+                updated.append(dict(rows[i]))
+            return 200, json.dumps(updated).encode("utf-8")
+
+        if method == "DELETE":
+            for i in reversed(matched_indices()):
+                rows.pop(i)
+            return 204, b""
+
+        return 400, b"{}"
+
+
+class _FakeUpstashRedis:
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.ttl: dict[str, int] = {}
+        self.calls: list[list[str]] = []
+
+    def handle(self, _method: str, _url: str, _headers: dict, body: bytes | None, _timeout: float):
+        cmd = json.loads((body or b"[]").decode("utf-8"))
+        self.calls.append(cmd)
+        op = cmd[0].upper()
+        if op == "GET":
+            return 200, json.dumps({"result": self.kv.get(cmd[1])}).encode("utf-8")
+        if op == "SET":
+            self.kv[cmd[1]] = cmd[2]
+            if len(cmd) >= 5 and cmd[3].upper() == "EX":
+                self.ttl[cmd[1]] = int(cmd[4])
+            return 200, json.dumps({"result": "OK"}).encode("utf-8")
+        if op == "DEL":
+            existed = 1 if cmd[1] in self.kv else 0
+            self.kv.pop(cmd[1], None)
+            self.ttl.pop(cmd[1], None)
+            return 200, json.dumps({"result": existed}).encode("utf-8")
+        if op == "INCR":
+            nxt = int(self.kv.get(cmd[1]) or 0) + 1
+            self.kv[cmd[1]] = str(nxt)
+            return 200, json.dumps({"result": nxt}).encode("utf-8")
+        return 400, json.dumps({"error": f"Unknown command {op}"}).encode("utf-8")
+
+
+class _FakeElasticsearch:
+    def __init__(self) -> None:
+        self.docs: dict[int, dict] = {}
+        self.search_requests: list[dict] = []
+
+    def handle(self, method: str, url: str, _headers: dict, body: bytes | None, _timeout: float):
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit(url)
+        parts = [p for p in parsed.path.split("/") if p]
+        payload = json.loads(body.decode("utf-8")) if body else {}
+
+        if method == "PUT" and len(parts) == 1:
+            return 200, json.dumps({"acknowledged": True}).encode("utf-8")
+        if method == "PUT" and len(parts) == 3 and parts[1] == "_doc":
+            pid = int(parts[2])
+            self.docs[pid] = payload
+            return 201, json.dumps({"_id": str(pid), "result": "created"}).encode("utf-8")
+        if method == "DELETE" and len(parts) == 3 and parts[1] == "_doc":
+            pid = int(parts[2])
+            self.docs.pop(pid, None)
+            return 200, json.dumps({"result": "deleted"}).encode("utf-8")
+        if method == "POST" and parts[-1] == "_search":
+            self.search_requests.append(payload)
+            q_text = ""
+            bool_q = (payload.get("query") or {}).get("bool") or {}
+            for m in bool_q.get("must") or []:
+                for sh in (m.get("bool") or {}).get("should") or []:
+                    if "multi_match" in sh:
+                        q_text = str(sh["multi_match"].get("query") or "").lower()
+            hits = []
+            for pid, doc in sorted(self.docs.items(), key=lambda x: -x[0]):
+                if not doc.get("is_active", True):
+                    continue
+                if q_text:
+                    hay = f"{doc.get('title','')} {doc.get('brand','')} {doc.get('shop_name','')} {doc.get('subcategory','')}".lower()
+                    if q_text not in hay:
+                        continue
+                hits.append({"_source": {"id": pid}})
+            return 200, json.dumps({"hits": {"total": {"value": len(hits)}, "hits": hits}}).encode("utf-8")
+        return 404, b"{}"
+
+
+class ExternalServiceAdaptersTests(unittest.TestCase):
+    def test_09_external_service_adapters(self) -> None:
+        """Verify Supabase, MongoDB, Redis, and Elasticsearch wiring without secrets or network."""
+        import backends
+
+        backends._CLIENT_CACHE.clear()
+        backends._INIT_FLAGS.clear()
+
+        sb = _FakeSupabaseRest()
+        mongo_db = _FakeMongoDB()
+        upstash = _FakeUpstashRedis()
+        es = _FakeElasticsearch()
+
+        # 1. Verify Supabase sb_secret_ header rules vs legacy JWT keys & error mapping
+        sb_secret_store = backends.SupabaseUserOrderStore(
+            "https://example.supabase.co",
+            "sb_secret_unit_test_placeholder",
+            transport=sb.handle,
+        )
+        sb_secret_store.get_user_by_email("nobody@example.com")
+        hdrs = sb.recorded_headers[-1]
+        self.assertEqual(hdrs["apikey"], "sb_secret_unit_test_placeholder")
+        self.assertEqual(hdrs["User-Agent"], "TanvirDressesServer/1.0")
+        self.assertNotIn("Authorization", hdrs)
+
+        sb_jwt_store = backends.SupabaseUserOrderStore(
+            "https://example.supabase.co",
+            "eyJhbGciOiJIUzI1NiJ9.test.sig",
+            transport=sb.handle,
+        )
+        sb_jwt_store.get_user_by_email("nobody@example.com")
+        self.assertEqual(sb.recorded_headers[-1]["Authorization"], "Bearer eyJhbGciOiJIUzI1NiJ9.test.sig")
+
+        with self.assertRaises(backends.BackendError) as ctx_503:
+            sb_secret_store._request("GET", "nonexistent_table")
+        self.assertEqual(ctx_503.exception.status, 503)
+        self.assertIn("supabase_schema.sql", ctx_503.exception.message)
+
+        # 2. Full API dispatch wiring all 4 external stores cleanly
+        mongo_store = backends.MongoCatalogStore("mongodb://fake", "tanvir_test", database=mongo_db)
+        redis_store = backends.RedisStateStore(
+            {"mode": "upstash", "url": "https://fake.upstash.io", "token": "tok"},
+            transport=upstash.handle,
+        )
+        es_store = backends.ElasticsearchSearchStore(
+            {"url": "https://fake.es.local", "api_key": "es-test-key", "index": "tanvir_products"},
+            transport=es.handle,
+        )
+
+        env_patch = {
+            "TANVIR_FORCE_SQLITE": "0",
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "sb_secret_unit_test_placeholder",
+            "MONGODB_URI": "mongodb://fake",
+            "UPSTASH_REDIS_REST_URL": "https://fake.upstash.io",
+            "UPSTASH_REDIS_REST_TOKEN": "tok",
+            "ELASTICSEARCH_URL": "https://fake.es.local",
+            "ELASTICSEARCH_API_KEY": "es-test-key",
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "fallback.db"
+            seed_database(tmp_db)
+            with (
+                patch.dict(os.environ, env_patch, clear=False),
+                patch.object(backends, "SupabaseUserOrderStore", return_value=sb_secret_store),
+                patch.object(backends, "MongoCatalogStore", return_value=mongo_store),
+                patch.object(backends, "RedisStateStore", return_value=redis_store),
+                patch.object(backends, "ElasticsearchSearchStore", return_value=es_store),
+            ):
+                # Health check reflects all 4 cloud services active
+                st, health, _ = api_handlers.handle_api_request("GET", "/api/health", "", None, None, db_path=tmp_db)
+                self.assertEqual(st, 200)
+                self.assertEqual(
+                    health["storage"],
+                    {
+                        "users_orders_payments": "supabase",
+                        "product_catalogue": "mongodb",
+                        "uploaded_media": "mongodb",
+                        "cart_and_sessions": "redis:upstash",
+                        "search_engine": "elasticsearch",
+                        "forced_sqlite": False,
+                    },
+                )
+
+                # Categories auto-seeded in MongoDB
+                st, cats_res, _ = api_handlers.handle_api_request("GET", "/api/categories", "", None, None, db_path=tmp_db)
+                self.assertEqual(st, 200)
+                self.assertEqual(len(cats_res["categories"]), 4)
+
+                # Supplier registration -> User in Supabase, Session in Redis
+                st, sup_reg, sup_cookies = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/auth/register",
+                    "",
+                    None,
+                    {
+                        "name": "Meera",
+                        "email": "meera@example.com",
+                        "password": "Password123",
+                        "role": "supplier",
+                        "shop_name": "Meera Silks",
+                        "upi_id": "meerasilks@okicici",
+                    },
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                sup_cookie_hdr = "; ".join(f"{k}={v}" for k, v in sup_cookies if v)
+                self.assertEqual(len(sb.tables["users"]), 1)
+                self.assertTrue(any(k.startswith("tanvir:session:") for k in upstash.kv))
+
+                # Upload product image -> Stored persistently in MongoDB product_images
+                png_1x1 = base64.b64encode(
+                    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+                ).decode("ascii")
+                st, up_res, _ = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/supplier/upload",
+                    "",
+                    sup_cookie_hdr,
+                    {"filename": "dress.png", "content_base64": png_1x1},
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                uploaded_fname = up_res["url"].rsplit("/", 1)[-1]
+                cloud_img = backends.get_cloud_uploaded_image(uploaded_fname)
+                self.assertIsNotNone(cloud_img)
+                self.assertEqual(cloud_img[1], "image/png")
+
+                # Create product -> Stored in MongoDB & indexed in Elasticsearch
+                st, prod_res, _ = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/supplier/products",
+                    "",
+                    sup_cookie_hdr,
+                    {
+                        "title": "Silk Anarkali Kurti",
+                        "category_slug": "women-ethnic",
+                        "subcategory": "Kurtis",
+                        "description": "Festive Chanderi silk kurta set",
+                        "price": 599,
+                        "mrp": 999,
+                        "stock": 5,
+                        "images": [up_res["url"]],
+                    },
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                pid = prod_res["product"]["id"]
+                self.assertIn(pid, es.docs)
+                self.assertEqual(mongo_db["products"].find_one({"id": pid})["title"], "Silk Anarkali Kurti")
+
+                # Guest adds to cart in Redis, then logs in / registers -> cart merges into user cart in Redis
+                st, _, guest_cookies = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/cart",
+                    "",
+                    None,
+                    {"product_id": pid, "quantity": 2},
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                guest_hdr = "; ".join(f"{k}={v}" for k, v in guest_cookies if v)
+
+                st, buyer_reg, buyer_cookies = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/auth/register",
+                    "",
+                    guest_hdr,
+                    {"name": "Ananya", "email": "ananya@example.com", "password": "Password123"},
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                buyer_uid = buyer_reg["user"]["id"]
+                buyer_hdr = "; ".join(f"{k}={v}" for k, v in buyer_cookies if v)
+                self.assertIn(f"tanvir:cart:user:{buyer_uid}", upstash.kv)
+
+                # Search via Elasticsearch -> Hydrated from MongoDB + Supabase
+                st, search_res, _ = api_handlers.handle_api_request(
+                    "GET", "/api/products", "q=Anarkali", buyer_hdr, None, db_path=tmp_db
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(len(search_res["products"]), 1)
+                self.assertEqual(search_res["products"][0]["seller"]["shop_name"], "Meera Silks")
+                self.assertTrue(es.search_requests)
+
+                # Checkout -> Supabase order + order_items, MongoDB stock decremented, Redis cart cleared
+                st, ord_res, _ = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/orders",
+                    "",
+                    buyer_hdr,
+                    {
+                        "payment_method": "UPI",
+                        "address": {
+                            "full_name": "Ananya",
+                            "phone": "9811122233",
+                            "house": "21 Park St",
+                            "street": "Sector 5",
+                            "pincode": "700091",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                self.assertEqual(len(sb.tables["orders"]), 1)
+                self.assertEqual(len(sb.tables["order_items"]), 1)
+                self.assertEqual(mongo_db["products"].find_one({"id": pid})["stock"], 3)
+                self.assertNotIn(f"tanvir:cart:user:{buyer_uid}", upstash.kv)
+                self.assertIn("pa=meerasilks@okicici", ord_res["order"]["upi_payment"]["upi_uri"])
 
 
 if __name__ == "__main__":
