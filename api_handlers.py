@@ -807,6 +807,7 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
                 "id": int(it["id"]),
                 "product_id": int(it["product_id"]),
                 "seller_id": int(it["seller_id"]),
+                "seller_shop_name": str(it.get("seller_shop_name") or it.get("seller_name") or ""),
                 "product_title": it["product_title"],
                 "product_code": it["product_code"],
                 "product_image": it["product_image"],

@@ -809,14 +809,17 @@
   // ---------------------------------------------------------------------------
   // Modal System (Auth, Checkout, Product Editor)
   // ---------------------------------------------------------------------------
-  function openModal(title, html) {
+  function openModal(title, html, { wide = false } = {}) {
     $("modalTitle").textContent = title;
     $("modalBody").innerHTML = html;
+    $("modalDialog").classList.toggle("modal-dialog-wide", Boolean(wide));
     $("modalBackdrop").classList.remove("hidden");
   }
 
   function closeModal() {
+    document.body.classList.remove("printing-invoice");
     $("modalBackdrop").classList.add("hidden");
+    $("modalDialog").classList.remove("modal-dialog-wide");
     $("modalBody").innerHTML = "";
   }
 
@@ -1080,6 +1083,7 @@
         }
         <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:10px;">
           <button type="button" class="btn btn-primary" id="confirmUpiPaidBtn">✔ I Have Paid — Confirm &amp; Track</button>
+          <button type="button" class="btn btn-outline" id="upiViewBillBtn">🧾 View / Print Bill</button>
           <button type="button" class="btn btn-secondary" id="deferUpiPaidBtn">View Orders</button>
         </div>
       </div>
@@ -1096,10 +1100,147 @@
         toast(err.message, "error");
       }
     });
+    $("upiViewBillBtn")?.addEventListener("click", () => openInvoiceModal(order));
     $("deferUpiPaidBtn")?.addEventListener("click", () => {
       closeModal();
       navigateTo("#orders");
     });
+  }
+
+  function openInvoiceModal(order) {
+    const addr = order.shipping_address || {};
+    const addrLines = [
+      addr.house,
+      addr.street,
+      addr.landmark ? `Near ${addr.landmark}` : "",
+      [addr.city, addr.state].filter(Boolean).join(", "),
+      addr.pincode ? `PIN - ${addr.pincode}` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+
+    const sellers = Array.from(
+      new Set(
+        (order.items || [])
+          .map((it) => it.seller_shop_name)
+          .filter(Boolean)
+      )
+    );
+    const soldBy = sellers.length ? sellers.join(", ") : "TANVIR DRESSES Verified Supplier";
+    const totalSavings =
+      Number(order.product_discount || 0) +
+      Number(order.return_type_discount || 0) +
+      Number(order.coupon_discount || 0) +
+      Number(order.upi_discount || 0);
+    const orderDate = (order.created_at || "").slice(0, 10);
+
+    openModal(
+      `Bill / Invoice — #${order.order_number}`,
+      `
+      <div class="invoice-sheet" id="invoiceSheet">
+        <div class="invoice-header">
+          <div>
+            <div class="invoice-brand">TANVIR DRESSES</div>
+            <div class="muted-text">Order Retail Bill &amp; Summary</div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-weight:800; font-size:0.95rem;">Invoice #INV-${esc(order.order_number)}</div>
+            <div class="muted-text">Order: <code>${esc(order.order_number)}</code> · Date: ${esc(orderDate)}</div>
+            <div style="margin-top:4px;">
+              <span class="status-pill ${esc(order.status)}">${esc(order.status)}</span>
+              <span class="muted-text" style="margin-left:6px;">${esc(order.payment_method)} · <strong>${esc(order.payment_status)}</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="invoice-meta-grid">
+          <div class="invoice-meta-box">
+            <div class="invoice-meta-label">Billed &amp; Delivered To</div>
+            <div style="font-weight:700;">${esc(order.customer_name)}</div>
+            <div class="muted-text">Phone: ${esc(order.customer_phone)}</div>
+            <div class="muted-text">${esc(addrLines)}</div>
+          </div>
+          <div class="invoice-meta-box">
+            <div class="invoice-meta-label">Sold By &amp; Dispatch</div>
+            <div style="font-weight:700;">${esc(soldBy)}</div>
+            <div class="muted-text">Est. Delivery: ${esc(order.estimated_delivery || "Standard Dispatch")}</div>
+            ${order.coupon_code ? `<div class="muted-text">Coupon Used: <code>${esc(order.coupon_code)}</code></div>` : ""}
+          </div>
+        </div>
+
+        <table class="invoice-table">
+          <thead>
+            <tr>
+              <th>Item Details</th>
+              <th style="text-align:center;">Qty</th>
+              <th style="text-align:right;">MRP</th>
+              <th style="text-align:right;">Rate</th>
+              <th style="text-align:right;">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${(order.items || [])
+              .map(
+                (it) => `
+              <tr>
+                <td>
+                  <div style="font-weight:600;">${esc(it.product_title)}</div>
+                  <div class="muted-text" style="font-size:0.78rem;">Code: ${esc(it.product_code)} · Size: ${esc(it.size)}${it.color ? ` · ${esc(it.color)}` : ""}${it.seller_shop_name ? ` · Seller: ${esc(it.seller_shop_name)}` : ""}</div>
+                </td>
+                <td style="text-align:center;">${it.quantity}</td>
+                <td style="text-align:right;" class="muted-text">${inr(it.unit_mrp)}</td>
+                <td style="text-align:right;">${inr(it.unit_effective_price)}</td>
+                <td style="text-align:right; font-weight:700;">${inr(it.line_total)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+
+        <div class="invoice-totals">
+          <div class="price-breakdown" style="margin-bottom:0;">
+            <div class="price-breakdown-row"><span>Total Product MRP</span><span>${inr(order.subtotal)}</span></div>
+            ${order.product_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Catalog Discount</span><span>−${inr(order.product_discount)}</span></div>` : ""}
+            ${order.return_type_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Defect Return Discount</span><span>−${inr(order.return_type_discount)}</span></div>` : ""}
+            ${order.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(order.coupon_code)})</span><span>−${inr(order.coupon_discount)}</span></div>` : ""}
+            ${order.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Prepaid Discount</span><span>−${inr(order.upi_discount)}</span></div>` : ""}
+            <div class="price-breakdown-row"><span>Delivery Charges</span><span>${order.delivery_fee > 0 ? inr(order.delivery_fee) : '<strong style="color:var(--green);">FREE</strong>'}</span></div>
+            <div class="price-breakdown-row invoice-grand-row">
+              <span>Grand Total (${esc(order.payment_status)})</span>
+              <span>${inr(order.total_payable)}</span>
+            </div>
+            ${
+              totalSavings > 0
+                ? `<div class="savings-banner" style="margin-top:8px; margin-bottom:0;">🎉 Total Saved on This Bill: ${inr(totalSavings)}</div>`
+                : ""
+            }
+            ${
+              order.is_resell
+                ? `<div class="price-breakdown-row" style="margin-top:8px; color:var(--brand-dark); font-weight:700;">
+                    <span>Resell Margin (+${inr(order.resell_margin_total)}) · Customer Total</span>
+                    <span>${inr(Number(order.total_payable) + Number(order.resell_margin_total))}</span>
+                  </div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="invoice-footer muted-text">
+          This is a computer-generated order bill from TANVIR DRESSES and requires no physical signature.
+        </div>
+
+        <div class="invoice-actions no-print">
+          <button type="button" class="btn btn-primary" id="printInvoiceBtn">🖨 Print / Save as PDF</button>
+          <button type="button" class="btn btn-secondary" id="closeInvoiceBtn">Close</button>
+        </div>
+      </div>
+    `,
+      { wide: true }
+    );
+
+    document.body.classList.add("printing-invoice");
+    $("printInvoiceBtn")?.addEventListener("click", () => window.print());
+    $("closeInvoiceBtn")?.addEventListener("click", closeModal);
   }
 
   // ---------------------------------------------------------------------------
@@ -1188,8 +1329,9 @@
 
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:14px; padding-top:12px; border-top:1px solid #f0f1f6;">
             <div class="muted-text">Deliver to: <strong>${esc(o.customer_name)}</strong> (${esc(o.shipping_address.city || "")} ${esc(o.shipping_address.pincode || "")}) · Est: ${esc(o.estimated_delivery)}</div>
-            <div style="display:flex; align-items:center; gap:12px;">
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
               <strong>Total Paid: ${inr(o.total_payable)}</strong>
+              <button type="button" class="btn btn-sm btn-secondary" data-view-bill="${o.id}">🧾 View / Print Bill</button>
               ${
                 o.payment_method === "UPI" && o.payment_status !== "Paid" && o.status !== "Cancelled" && o.upi_payment?.available
                   ? `<button type="button" class="btn btn-sm btn-primary" data-pay-order="${o.id}">📲 Pay via UPI QR</button>`
@@ -1675,6 +1817,12 @@
         if (ord) openUpiPaymentModal(ord);
         return;
       }
+      if (target.dataset.viewBill) {
+        const oid = Number(target.dataset.viewBill);
+        const ord = (state.orders || []).find((o) => o.id === oid);
+        if (ord) openInvoiceModal(ord);
+        return;
+      }
       if (target.dataset.cancelOrder) {
         try {
           await api(`/api/orders/${target.dataset.cancelOrder}/cancel`, { method: "POST", body: {} });
@@ -2015,8 +2163,9 @@
               ${order.is_resell ? `<div class="price-breakdown-row" style="color:var(--brand-dark);"><span>Resell Margin Earned</span><strong>+${inr(order.resell_margin_total)}</strong></div>` : ""}
             </div>
           </div>
-          <div style="display:flex; gap:10px; justify-content:center;">
+          <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" id="goTrackOrderBtn">📦 Track Order</button>
+            <button type="button" class="btn btn-outline" id="viewOrderBillBtn">🧾 View / Print Bill</button>
             <button type="button" class="btn btn-secondary" id="continueShopAfterOrderBtn">Continue Shopping</button>
           </div>
         </div>
@@ -2026,6 +2175,7 @@
         closeModal();
         navigateTo("#orders");
       });
+      $("viewOrderBillBtn").addEventListener("click", () => openInvoiceModal(order));
       $("continueShopAfterOrderBtn").addEventListener("click", () => {
         closeModal();
         navigateTo("#home");
