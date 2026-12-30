@@ -58,6 +58,19 @@ PINCODE_REGIONS = {
 }
 
 _PINCODE_METRO_PREFIXES = {"110", "380", "400", "411", "500", "560", "600", "700"}
+_PINCODE_REMOTE_PREFIX3 = {"190", "191", "192", "193", "194", "737", "744"}
+
+
+def _compute_pincode_delivery_fee(code: str | None) -> tuple[int, str]:
+    """Compute variable delivery charge and zone label from a 6-digit Indian PIN code."""
+    pin = str(code or "").strip()
+    if not PINCODE_RE.match(pin):
+        return 0, ""
+    if pin[:3] in _PINCODE_METRO_PREFIXES:
+        return 40, "Metro Zone"
+    if pin[0] in {"8", "9"} or pin[:2] == "79" or pin[:3] in _PINCODE_REMOTE_PREFIX3:
+        return 90, "Extended / Remote Zone"
+    return 60, "Standard India Zone"
 
 _PINCODE_PREFIX2_STATES = {
     "11": "Delhi",
@@ -503,29 +516,12 @@ def _serialize_product(
     }
 
 
-def _compute_coupon(coupon_code: str, base_amount: int) -> tuple[str, int, str]:
-    code = (coupon_code or "").strip().upper()
-    if not code:
-        return "", 0, ""
-    rule = COUPONS.get(code)
-    if not rule:
-        raise ApiError(400, f"Invalid coupon '{code}'. Try TANVIR10, FIRST50, or SAVE100.")
-    if base_amount < rule["min_order"]:
-        raise ApiError(400, f"Coupon {code} requires minimum cart value of ₹{rule['min_order']}.")
-    if rule["type"] == "percent":
-        disc = min(rule["max_discount"], round(base_amount * rule["value"] / 100))
-    else:
-        disc = min(rule["max_discount"], base_amount)
-    return code, int(disc), rule["label"]
-
-
 def _build_cart_summary(
     store: MarketplaceStore,
     owner_key: str,
     *,
-    coupon_code: str = "",
+    pincode: str = "",
     payment_method: str = "COD",
-    strict_coupon: bool = False,
 ) -> dict[str, Any]:
     raw_items = sorted(store.state.get_cart_items(owner_key), key=lambda x: -int(x["id"]))
     prods_by_id = store.catalog.get_products_by_ids([int(it["product_id"]) for it in raw_items])
@@ -535,10 +531,8 @@ def _build_cart_summary(
 
     items: list[dict[str, Any]] = []
     seller_buckets: dict[int, dict[str, Any]] = {}
-    subtotal_mrp = 0
     selling_total = 0
     return_type_discount = 0
-    resell_margin_total = 0
     total_qty = 0
 
     for citem in raw_items:
@@ -553,16 +547,13 @@ def _build_cart_summary(
         is_defect = citem["return_type"] == "defect_only"
         eff_disc = defect_disc if is_defect else 0
         unit_effective = max(1, price - eff_disc)
-        margin = max(0, int(citem["resell_margin"] or 0))
         images = _json_loads(row["images_json"], ["/api/placeholder/product-default.svg"])
         line_total = unit_effective * qty
         seller_id = int(row["seller_id"])
         shop_name = str(seller.get("shop_name") or seller.get("name") or "")
 
-        subtotal_mrp += mrp * qty
         selling_total += price * qty
         return_type_discount += eff_disc * qty
-        resell_margin_total += margin * qty
         total_qty += qty
 
         bucket = seller_buckets.setdefault(
@@ -594,37 +585,27 @@ def _build_cart_summary(
                 "unit_price": price,
                 "unit_effective_price": unit_effective,
                 "wrong_defect_discount": defect_disc,
-                "resell_margin": margin,
+                "resell_margin": 0,
                 "line_total": line_total,
-                "customer_line_total": (unit_effective + margin) * qty,
+                "customer_line_total": line_total,
                 "is_active": bool(row["is_active"]),
             }
         )
 
-    product_discount = max(0, subtotal_mrp - selling_total)
     after_return_total = max(0, selling_total - return_type_discount)
+    resolved_pin = str(pincode or "").strip()
+    if not PINCODE_RE.match(resolved_pin):
+        saved_addrs = store.users_orders.list_addresses(owner_key)
+        resolved_pin = str((saved_addrs[0].get("pincode") if saved_addrs else "") or "").strip()
 
-    applied_coupon = ""
-    coupon_discount = 0
-    coupon_message = ""
-    if coupon_code and after_return_total > 0:
-        try:
-            applied_coupon, coupon_discount, coupon_message = _compute_coupon(coupon_code, after_return_total)
-        except ApiError:
-            if strict_coupon:
-                raise
-            applied_coupon = ""
-            coupon_discount = 0
-            coupon_message = ""
+    if after_return_total > 0 and PINCODE_RE.match(resolved_pin):
+        delivery_fee, delivery_zone = _compute_pincode_delivery_fee(resolved_pin)
+    else:
+        delivery_fee, delivery_zone = 0, ""
+        if not PINCODE_RE.match(resolved_pin):
+            resolved_pin = ""
 
-    after_coupon = max(0, after_return_total - coupon_discount)
-    upi_discount = 0
-    if payment_method.upper() == "UPI" and after_coupon >= 199:
-        upi_discount = min(50, max(15, round(after_coupon * 0.05)))
-
-    delivery_fee = 0
-    total_payable = max(0, after_coupon - upi_discount + delivery_fee)
-    total_savings = product_discount + return_type_discount + coupon_discount + upi_discount
+    total_payable = max(0, after_return_total + delivery_fee) if after_return_total > 0 else 0
     upi_payment, upi_payments = _build_upi_payment_entries(
         list(seller_buckets.values()),
         total_payable,
@@ -634,25 +615,24 @@ def _build_cart_summary(
     return {
         "items": items,
         "item_count": total_qty,
-        "subtotal": subtotal_mrp,
+        "subtotal": selling_total,
         "selling_total": selling_total,
-        "product_discount": product_discount,
+        "product_discount": 0,
         "return_type_discount": return_type_discount,
-        "coupon_code": applied_coupon,
-        "coupon_discount": coupon_discount,
-        "coupon_message": coupon_message,
-        "upi_discount": upi_discount,
+        "coupon_code": "",
+        "coupon_discount": 0,
+        "coupon_message": "",
+        "upi_discount": 0,
         "delivery_fee": delivery_fee,
-        "resell_margin_total": resell_margin_total,
+        "delivery_pincode": resolved_pin,
+        "delivery_zone": delivery_zone,
+        "resell_margin_total": 0,
         "total_payable": total_payable,
-        "customer_collect_total": total_payable + resell_margin_total,
-        "total_savings": total_savings,
+        "customer_collect_total": total_payable,
+        "total_savings": return_type_discount,
         "upi_payment": upi_payment,
         "upi_payments": upi_payments,
-        "available_coupons": [
-            {"code": k, "label": v["label"], "min_order": v["min_order"]}
-            for k, v in COUPONS.items()
-        ],
+        "available_coupons": [],
     }
 
 
@@ -1225,21 +1205,12 @@ def _dispatch_api_request(
         # Cart & Coupons
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/cart":
-            coupon = q1("coupon")
+            pin = q1("pincode")
             pay_method = q1("payment_method", "COD")
-            return 200, _build_cart_summary(store, owner_key, coupon_code=coupon, payment_method=pay_method), cookies_out
+            return 200, _build_cart_summary(store, owner_key, pincode=pin, payment_method=pay_method), cookies_out
 
         if method == "POST" and path == "/api/cart/coupon":
-            coupon = _clean_str(payload.get("coupon_code"), "Coupon code", max_len=30)
-            pay_method = _clean_str(payload.get("payment_method") or "COD", "Payment method", required=False, max_len=20)
-            summary = _build_cart_summary(
-                store,
-                owner_key,
-                coupon_code=coupon,
-                payment_method=pay_method,
-                strict_coupon=True,
-            )
-            return 200, summary, cookies_out
+            raise ApiError(400, "Promo coupons are currently disabled.")
 
         if method == "POST" and path == "/api/cart":
             pid = _require_int(payload.get("product_id"), "product_id", minimum=1)
@@ -1255,7 +1226,7 @@ def _dispatch_api_request(
             color = str(payload.get("color") or (colors[0] if colors else "")).strip()
             return_type = "defect_only" if payload.get("return_type") == "defect_only" else "all"
             quantity = _require_int(payload.get("quantity", 1), "quantity", minimum=1, maximum=10)
-            resell_margin = _require_int(payload.get("resell_margin", 0), "resell_margin", minimum=0, maximum=10000)
+            resell_margin = 0
 
             existing_items = store.state.get_cart_items(owner_key)
             has_variant = any(
@@ -1306,11 +1277,7 @@ def _dispatch_api_request(
                 if "return_type" in payload
                 else None
             )
-            margin = (
-                _require_int(payload["resell_margin"], "resell_margin", minimum=0, maximum=10000)
-                if "resell_margin" in payload
-                else None
-            )
+            margin = 0 if "resell_margin" in payload else None
             store.state.update_cart_item(
                 owner_key,
                 cid,
@@ -1337,6 +1304,7 @@ def _dispatch_api_request(
                 raise ApiError(400, "Enter a valid 6-digit Indian pincode (cannot start with 0).")
             info = _lookup_pincode(code)
             days = info["days"]
+            deliv_fee, deliv_zone = _compute_pincode_delivery_fee(code)
             eta_dt = datetime.now(timezone.utc) + timedelta(days=days)
             return (
                 200,
@@ -1350,7 +1318,9 @@ def _dispatch_api_request(
                     "post_offices": info["post_offices"],
                     "source": info["source"],
                     "cod_available": True,
-                    "free_delivery": True,
+                    "free_delivery": deliv_fee == 0,
+                    "delivery_fee": deliv_fee,
+                    "delivery_zone": deliv_zone,
                     "estimated_days": days,
                     "estimated_date": eta_dt.strftime("%a, %d %b"),
                 },
@@ -1423,15 +1393,7 @@ def _dispatch_api_request(
             if pay_method not in ("UPI", "COD", "CARD", "NETBANKING"):
                 raise ApiError(400, "Unsupported payment method.")
 
-            coupon_code = str(payload.get("coupon_code") or "").strip()
-            cart_summary = _build_cart_summary(
-                store,
-                owner_key,
-                coupon_code=coupon_code,
-                payment_method=pay_method,
-                strict_coupon=bool(coupon_code),
-            )
-            if not cart_summary["items"]:
+            if not store.state.get_cart_items(owner_key):
                 raise ApiError(400, "Your bag is empty. Add products before checking out.")
 
             # Resolve or validate address
@@ -1472,6 +1434,15 @@ def _dispatch_api_request(
                 if not PINCODE_RE.match(shipping_addr["pincode"]):
                     raise ApiError(400, "Pincode must be a valid 6-digit Indian pincode.")
 
+            cart_summary = _build_cart_summary(
+                store,
+                owner_key,
+                pincode=shipping_addr["pincode"],
+                payment_method=pay_method,
+            )
+            if not cart_summary["items"]:
+                raise ApiError(400, "Your bag is empty. Add products before checking out.")
+
             # Verify stock for every item before committing
             prods_by_id = store.catalog.get_products_by_ids([int(it["product_id"]) for it in cart_summary["items"]])
             for it in cart_summary["items"]:
@@ -1481,9 +1452,8 @@ def _dispatch_api_request(
                 if int(prod["stock"]) < int(it["quantity"]):
                     raise ApiError(400, f"Insufficient stock for '{it['title']}' (only {prod['stock']} left).")
 
-            resell_mode = bool(payload.get("is_resell")) or cart_summary["resell_margin_total"] > 0
-            extra_margin = _require_int(payload.get("extra_resell_margin", 0), "extra_resell_margin", minimum=0, maximum=10000)
-            total_margin = cart_summary["resell_margin_total"] + extra_margin
+            resell_mode = False
+            total_margin = 0
 
             if pay_method == "UPI":
                 missing_sellers = [p["shop_name"] for p in cart_summary.get("upi_payments", []) if not p.get("available")]

@@ -226,13 +226,19 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         status, odisha_pin = client.request("GET", "/api/pincode/751001")
         self.assertEqual(status, 200)
         self.assertEqual(odisha_pin["state"], "Odisha")
+        self.assertEqual(odisha_pin["delivery_fee"], 60)
         self.assertNotIn("Kolkata", odisha_pin["region"])
         self.assertNotIn("Guwahati", odisha_pin["region"])
 
         status, tripura_pin = client.request("GET", "/api/pincode/799001")
         self.assertEqual(status, 200)
         self.assertEqual(tripura_pin["state"], "Tripura")
+        self.assertEqual(tripura_pin["delivery_fee"], 90)
         self.assertNotIn("Kolkata", tripura_pin["region"])
+
+        status, metro_pin = client.request("GET", "/api/pincode/400001")
+        self.assertEqual(status, 200)
+        self.assertEqual(metro_pin["delivery_fee"], 40)
 
         status, wb_pin = client.request("GET", "/api/pincode/734001")
         self.assertEqual(status, 200)
@@ -311,7 +317,7 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         pid = prod["id"]
         initial_stock = prod["stock"]
 
-        # Guest adds 2 items with resell margin
+        # Guest adds 2 items (any supplied resell_margin is ignored cleanly)
         status, cart = guest.request(
             "POST",
             "/api/cart",
@@ -325,7 +331,8 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(cart["item_count"], 2)
-        self.assertEqual(cart["resell_margin_total"], 200)
+        self.assertEqual(cart["resell_margin_total"], 0)
+        self.assertEqual(cart["product_discount"], 0)
 
         # Guest toggles wishlist
         status, wish = guest.request("POST", "/api/wishlist/toggle", {"product_id": pid})
@@ -351,23 +358,29 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(me["cart_count"], 2)
         self.assertIn(pid, me["wishlist_ids"])
 
-        # Apply coupon & check invalid coupon
-        status, bad_cp = guest.request("POST", "/api/cart/coupon", {"coupon_code": "INVALID99"})
+        # Promo coupons are disabled, and UPI prepaid discount is removed
+        status, dis_cp = guest.request("POST", "/api/cart/coupon", {"coupon_code": "TANVIR10"})
         self.assertEqual(status, 400)
-        self.assertIn("Invalid coupon", bad_cp["error"])
 
-        status, good_cp = guest.request("POST", "/api/cart/coupon", {"coupon_code": "TANVIR10", "payment_method": "UPI"})
+        status, metro_cart = guest.request("GET", "/api/cart?payment_method=UPI&pincode=400001")
         self.assertEqual(status, 200)
-        self.assertGreater(good_cp["coupon_discount"], 0)
-        self.assertGreater(good_cp["upi_discount"], 0)
+        self.assertEqual(metro_cart["delivery_fee"], 40)
+        self.assertEqual(metro_cart["product_discount"], 0)
+        self.assertEqual(metro_cart["coupon_discount"], 0)
+        self.assertEqual(metro_cart["upi_discount"], 0)
+        self.assertEqual(metro_cart["total_payable"], prod["price"] * 2 + 40)
 
-        # Place order with inline address & UPI
+        status, remote_cart = guest.request("GET", "/api/cart?payment_method=COD&pincode=799001")
+        self.assertEqual(status, 200)
+        self.assertEqual(remote_cart["delivery_fee"], 90)
+        self.assertEqual(remote_cart["total_payable"], prod["price"] * 2 + 90)
+
+        # Place order with inline Metro address (Mumbai 400001 -> ₹40 delivery) & UPI
         status, placed = guest.request(
             "POST",
             "/api/orders",
             {
                 "payment_method": "UPI",
-                "coupon_code": "TANVIR10",
                 "address": {
                     "full_name": "Riya Kapoor",
                     "phone": "9811223344",
@@ -382,8 +395,13 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(status, 201)
         order = placed["order"]
         self.assertEqual(order["status"], "Placed")
-        self.assertTrue(order["is_resell"])
-        self.assertEqual(order["resell_margin_total"], 200)
+        self.assertFalse(order["is_resell"])
+        self.assertEqual(order["resell_margin_total"], 0)
+        self.assertEqual(order["product_discount"], 0)
+        self.assertEqual(order["coupon_discount"], 0)
+        self.assertEqual(order["upi_discount"], 0)
+        self.assertEqual(order["delivery_fee"], 40)
+        self.assertEqual(order["total_payable"], prod["price"] * 2 + 40)
 
         # Verify stock decreased by 2
         _, after_order = guest.request("GET", f"/api/products/{pid}")
@@ -740,10 +758,12 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(dash["seller"]["upi_id"], "zoyaboutique@oksbi")
         self.assertTrue(dash["upi_preview_qr"]["qr_data_uri"].startswith("data:image/svg+xml;base64,"))
 
-        # Buyer refreshes UPI cart & sees QR locked to seller UPI ID + exact payable amount
-        st, upi_cart = buyer.request("GET", "/api/cart?payment_method=UPI")
+        # Buyer refreshes UPI cart with delivery PIN & sees QR locked to seller UPI ID + payable (₹200 + ₹40 PIN delivery = ₹240)
+        st, upi_cart = buyer.request("GET", "/api/cart?payment_method=UPI&pincode=700029")
         self.assertEqual(st, 200)
         self.assertTrue(upi_cart["upi_payment"]["available"])
+        self.assertEqual(upi_cart["delivery_fee"], 40)
+        self.assertEqual(upi_cart["total_payable"], 240)
         self.assertEqual(upi_cart["upi_payment"]["upi_id"], "zoyaboutique@oksbi")
         self.assertEqual(upi_cart["upi_payment"]["amount"], upi_cart["total_payable"])
         expected_am = f"am={upi_cart['total_payable']:.2f}"
@@ -1245,6 +1265,8 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                 self.assertEqual(st, 201)
                 self.assertEqual(len(sb.tables["orders"]), 1)
                 self.assertEqual(len(sb.tables["order_items"]), 1)
+                self.assertEqual(ord_res["order"]["delivery_fee"], 40)
+                self.assertEqual(ord_res["order"]["total_payable"], 599 * 2 + 40)
                 self.assertEqual(mongo_db["products"].find_one({"id": pid})["stock"], 3)
                 self.assertNotIn(f"tanvir:cart:user:{buyer_uid}", upstash.kv)
                 self.assertIn("pa=meerasilks@okicici", ord_res["order"]["upi_payment"]["upi_uri"])

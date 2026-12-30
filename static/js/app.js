@@ -8,9 +8,10 @@
     totalProducts: 0,
     cart: null,
     orders: [],
+    savedAddresses: [],
     wishlistIds: new Set(),
     followedSellerIds: new Set(),
-    couponCode: "",
+    deliveryPincode: "",
     checkoutPayment: "COD",
     selectedAddressId: null,
     filters: {
@@ -32,8 +33,6 @@
       size: "",
       color: "",
       returnType: "all",
-      resellEnabled: false,
-      resellMargin: 80,
     },
   };
 
@@ -313,7 +312,7 @@
             ${p.discount_pct > 0 ? `<span class="price-off">${p.discount_pct}% off</span>` : ""}
           </div>
           <div class="card-meta-row">
-            <span class="delivery-pill">${p.free_delivery ? "Free Delivery" : "Standard Delivery"}</span>
+            <span class="delivery-pill">PIN-based Delivery</span>
             <span class="rating-pill">${p.rating} ★ <small>(${p.rating_count})</small></span>
           </div>
           <div class="card-actions">
@@ -469,7 +468,7 @@
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
               <span class="rating-pill">${p.rating} ★</span>
               <span class="muted-text">${p.rating_count} Ratings · ${reviews.length} Reviews</span>
-              <span class="delivery-pill">${p.free_delivery ? "🚚 Free Delivery" : ""}</span>
+              <span class="delivery-pill">🚚 PIN-Based Delivery</span>
               <span class="delivery-pill">↩️ 7-Day Easy Returns</span>
               <span class="delivery-pill">${p.stock > 5 ? `In Stock (${p.stock})` : p.stock > 0 ? `Only ${p.stock} left!` : "Out of Stock"}</span>
             </div>
@@ -505,45 +504,12 @@
 
           <!-- Delivery Pincode Check -->
           <div class="detail-card">
-            <div class="field-label">Check Delivery &amp; Cash on Delivery</div>
+            <div class="field-label">Check Delivery Fee, ETA &amp; Cash on Delivery</div>
             <div class="pincode-row">
-              <input type="text" id="pincodeInput" maxlength="6" placeholder="Enter 6-digit Pincode (e.g. 560038)" />
+              <input type="text" id="pincodeInput" maxlength="6" value="${esc(state.deliveryPincode)}" placeholder="Enter 6-digit Pincode (e.g. 560038)" />
               <button type="button" class="btn btn-secondary" id="checkPincodeBtn">Check</button>
             </div>
-            <div id="pincodeResult" class="muted-text" style="margin-top:8px;">Free Delivery · Dispatches within ${p.dispatch_days} days</div>
-          </div>
-
-          <!-- Resell & Earn Margin Card -->
-          <div class="detail-card resell-box">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
-              <div>
-                <h4>💸 Resell &amp; Earn Profit (Zero Investment)</h4>
-                <p class="muted-text" style="margin:2px 0 0;">Share on WhatsApp/Instagram with your margin — TANVIR DRESSES delivers straight to your customer!</p>
-              </div>
-              <label class="toggle-check" style="margin:0; font-weight:700;">
-                <input type="checkbox" id="resellToggle" ${resellEnabled ? "checked" : ""} />
-                <span>Resell</span>
-              </label>
-            </div>
-            <div id="resellPanel" class="${resellEnabled ? "" : "hidden"}" style="margin-top:12px;">
-              <div class="resell-margin-presets">
-                <span class="field-label" style="margin:0;">Your Margin:</span>
-                ${[50, 100, 150, 250]
-                  .map(
-                    (m) => `<button type="button" class="chip-btn ${resellMargin === m ? "active" : ""}" data-resell-preset="${m}">+${inr(m)}</button>`
-                  )
-                  .join("")}
-                <input type="number" id="resellCustomInput" min="0" max="10000" value="${resellMargin}" style="width:92px; padding:5px 8px; border:1px solid var(--border); border-radius:8px;" />
-              </div>
-              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:#fff; padding:12px; border-radius:10px; border:1px solid var(--border);">
-                <div>
-                  <div class="muted-text">Customer Final Price</div>
-                  <strong style="font-size:1.25rem; color:var(--brand-dark);" id="resellCustomerPrice">${inr(activePrice + resellMargin)}</strong>
-                  <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;" id="resellProfitPill">Your Profit: ${inr(resellMargin)}</span>
-                </div>
-                <button type="button" class="btn btn-primary btn-sm" id="copyResellPitchBtn">📋 Copy WhatsApp Pitch</button>
-              </div>
-            </div>
+            <div id="pincodeResult" class="muted-text" style="margin-top:8px;">Enter PIN code to check delivery charge · Dispatches within ${p.dispatch_days} days</div>
           </div>
 
           <!-- Supplier / Sold By -->
@@ -696,13 +662,20 @@
     $("cartDrawer").classList.add("hidden");
   }
 
-  async function refreshCart(paymentMethod = state.checkoutPayment) {
+  async function refreshCart(paymentMethod = state.checkoutPayment, pincode = state.deliveryPincode) {
     const qs = new URLSearchParams();
-    if (state.couponCode) qs.set("coupon", state.couponCode);
+    if (pincode && /^[1-9]\d{5}$/.test(pincode)) qs.set("pincode", pincode);
     if (paymentMethod) qs.set("payment_method", paymentMethod);
     state.cart = await api(`/api/cart?${qs.toString()}`);
     updateHeaderBadges();
     renderCartDrawer();
+  }
+
+  function formatDeliveryFeeValue(c) {
+    if (c && c.delivery_pincode) {
+      return `${inr(c.delivery_fee)}${c.delivery_zone ? ` <span class="muted-text" style="font-weight:400;">(${esc(c.delivery_zone)})</span>` : ""}`;
+    }
+    return `<span class="muted-text">Calculated by PIN</span>`;
   }
 
   function renderCartDrawer() {
@@ -715,7 +688,7 @@
         <div class="empty-state" style="margin:auto 0;">
           <div class="empty-emoji">🛍️</div>
           <h3>Your Bag is Empty</h3>
-          <p class="muted-text">Add products from the catalog to enjoy lowest prices and free delivery.</p>
+          <p class="muted-text">Add products from the catalog to start shopping.</p>
           <button type="button" class="btn btn-primary" id="emptyCartShopBtn">Start Shopping</button>
         </div>
       `;
@@ -723,10 +696,9 @@
       return;
     }
 
-    body.innerHTML = `
-      ${c.items
-        .map(
-          (it) => `
+    body.innerHTML = c.items
+      .map(
+        (it) => `
         <div class="cart-item-card">
           <img src="${esc(it.image)}" alt="${esc(it.title)}" />
           <div style="display:flex; flex-direction:column; gap:6px;">
@@ -739,12 +711,6 @@
             </div>
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <strong>${inr(it.unit_effective_price)}</strong>
-              ${it.unit_mrp > it.unit_effective_price ? `<span class="price-mrp">${inr(it.unit_mrp)}</span>` : ""}
-              ${
-                it.resell_margin > 0
-                  ? `<span class="delivery-pill" style="background:var(--brand-soft); color:var(--brand-dark);">Resell +${inr(it.resell_margin)}/unit</span>`
-                  : ""
-              }
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:2px;">
               <div class="qty-stepper">
@@ -757,45 +723,17 @@
           </div>
         </div>
       `
-        )
-        .join("")}
+      )
+      .join("");
 
-      <!-- Coupons -->
-      <div class="detail-card" style="padding:12px;">
-        <div class="field-label">Apply Promo Coupon</div>
-        <div style="display:flex; gap:8px;">
-          <input type="text" id="couponInput" class="field-input" value="${esc(state.couponCode)}" placeholder="Enter TANVIR10, FIRST50, SAVE100" />
-          <button type="button" class="btn btn-secondary btn-sm" id="applyCouponBtn">Apply</button>
-        </div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
-          ${(c.available_coupons || [])
-            .map(
-              (cp) => `<button type="button" class="chip-btn ${c.coupon_code === cp.code ? "active" : ""}" data-pick-coupon="${cp.code}">${cp.code} (${cp.label})</button>`
-            )
-            .join("")}
-        </div>
-        ${c.coupon_code ? `<div class="muted-text" style="color:var(--green); margin-top:6px;">✔ Applied ${esc(c.coupon_code)}: saved ${inr(c.coupon_discount)}</div>` : ""}
-      </div>
-    `;
-
+    const itemsTotal = Number(c.selling_total || 0) - Number(c.return_type_discount || 0);
     foot.innerHTML = `
-      <div class="savings-banner">🎉 Yay! You save ${inr(c.total_savings)} on this order</div>
       <div class="price-breakdown">
-        <div class="price-breakdown-row"><span>Total Product MRP</span><span>${inr(c.subtotal)}</span></div>
-        <div class="price-breakdown-row" style="color:var(--green)"><span>Catalog Discount</span><span>−${inr(c.product_discount)}</span></div>
-        ${c.return_type_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Wrong/Defect Return Savings</span><span>−${inr(c.return_type_discount)}</span></div>` : ""}
-        ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
-        <div class="price-breakdown-row"><span>Delivery Fee</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
+        <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(itemsTotal)}</span></div>
+        <div class="price-breakdown-row"><span>Delivery Fee${c.delivery_pincode ? ` (PIN ${esc(c.delivery_pincode)})` : ""}</span><span>${formatDeliveryFeeValue(c)}</span></div>
         <div class="price-breakdown-row" style="font-size:1.05rem; font-weight:800; padding-top:6px; border-top:1px solid var(--border);">
           <span>Order Total</span><span>${inr(c.total_payable)}</span>
         </div>
-        ${
-          c.resell_margin_total > 0
-            ? `<div class="price-breakdown-row" style="color:var(--brand-dark); font-weight:700;">
-                <span>Your Resell Profit (Collect ${inr(c.customer_collect_total)})</span><span>+${inr(c.resell_margin_total)}</span>
-              </div>`
-            : ""
-        }
       </div>
       <button type="button" class="btn btn-primary btn-lg" style="width:100%;" id="openCheckoutBtn">Continue to Checkout →</button>
     `;
@@ -891,20 +829,23 @@
   // ---------------------------------------------------------------------------
   async function openCheckoutModal() {
     closeCartDrawer();
-    const [{ addresses }, cartData] = await Promise.all([
-      api("/api/addresses"),
-      api(`/api/cart?coupon=${encodeURIComponent(state.couponCode)}&payment_method=${encodeURIComponent(state.checkoutPayment)}`),
-    ]);
+    const { addresses } = await api("/api/addresses");
+    state.savedAddresses = addresses;
+    if (!state.selectedAddressId && addresses.length) {
+      state.selectedAddressId = addresses[0].id;
+    }
+    const activeAddr = addresses.find((a) => a.id === Number(state.selectedAddressId)) || addresses[0];
+    const activePin = activeAddr?.pincode || state.deliveryPincode || "";
+    if (activePin) state.deliveryPincode = activePin;
+
+    const pinQs = activePin && /^[1-9]\d{5}$/.test(activePin) ? `&pincode=${encodeURIComponent(activePin)}` : "";
+    const cartData = await api(`/api/cart?payment_method=${encodeURIComponent(state.checkoutPayment)}${pinQs}`);
     state.cart = cartData;
     updateHeaderBadges();
     if (!cartData.items.length) {
       renderCartDrawer();
       toast("Your bag is empty.", "error");
       return;
-    }
-
-    if (!state.selectedAddressId && addresses.length) {
-      state.selectedAddressId = addresses[0].id;
     }
 
     const renderBody = (addrs, showNewAddrForm = !addrs.length) => {
@@ -959,7 +900,7 @@
               <label class="return-option-card ${state.checkoutPayment === "UPI" ? "active" : ""}">
                 <input type="radio" name="payMethod" value="UPI" ${state.checkoutPayment === "UPI" ? "checked" : ""} />
                 <strong>UPI (GPay / PhonePe / Paytm)</strong>
-                <span class="delivery-pill" style="background:var(--green-soft); color:var(--green); margin-left:6px;">Scan QR · Extra Discount!</span>
+                <span class="delivery-pill" style="background:var(--brand-soft); color:var(--brand-dark); margin-left:6px;">Scan Seller UPI QR</span>
               </label>
               <label class="return-option-card ${state.checkoutPayment === "COD" ? "active" : ""}">
                 <input type="radio" name="payMethod" value="COD" ${state.checkoutPayment === "COD" ? "checked" : ""} />
@@ -991,14 +932,34 @@
     return `
       <div class="price-breakdown" style="margin-bottom:0;">
         <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(c.selling_total - c.return_type_discount)}</span></div>
-        ${c.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(c.coupon_code)})</span><span>−${inr(c.coupon_discount)}</span></div>` : ""}
-        ${c.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Instant Discount</span><span>−${inr(c.upi_discount)}</span></div>` : ""}
-        <div class="price-breakdown-row"><span>Delivery</span><span style="color:var(--green); font-weight:700;">FREE</span></div>
+        <div class="price-breakdown-row"><span>Delivery Fee${c.delivery_pincode ? ` (PIN ${esc(c.delivery_pincode)})` : ""}</span><span>${formatDeliveryFeeValue(c)}</span></div>
         <div class="price-breakdown-row" style="font-weight:800; font-size:1.1rem; border-top:1px solid var(--border); padding-top:6px;">
           <span>Total Payable</span><span id="checkoutPayableAmount">${inr(c.total_payable)}</span>
         </div>
       </div>
     `;
+  }
+
+  async function syncCheckoutPricingUI(pincodeOverride) {
+    if (pincodeOverride !== undefined) {
+      state.deliveryPincode = String(pincodeOverride || "").trim();
+    }
+    await refreshCart(state.checkoutPayment, state.deliveryPincode);
+    if (!state.cart) return;
+    const bdEl = $("checkoutPriceBreakdown");
+    if (bdEl) bdEl.innerHTML = renderCheckoutBreakdownHtml(state.cart);
+    const upiBox = $("checkoutUpiBox");
+    if (upiBox) {
+      upiBox.classList.toggle("hidden", state.checkoutPayment !== "UPI");
+      upiBox.innerHTML = state.checkoutPayment === "UPI" ? renderCheckoutUpiHtml(state.cart) : "";
+    }
+    const btn = $("placeOrderBtn");
+    if (btn) {
+      btn.textContent =
+        state.checkoutPayment === "UPI"
+          ? `Proceed to Pay · ${inr(state.cart.total_payable)}`
+          : `Place Order · ${inr(state.cart.total_payable)}`;
+    }
   }
 
   function renderCheckoutUpiHtml(c) {
@@ -1100,11 +1061,6 @@
       )
     );
     const soldBy = sellers.length ? sellers.join(", ") : "TANVIR DRESSES Verified Supplier";
-    const totalSavings =
-      Number(order.product_discount || 0) +
-      Number(order.return_type_discount || 0) +
-      Number(order.coupon_discount || 0) +
-      Number(order.upi_discount || 0);
     const orderDate = (order.created_at || "").slice(0, 10);
 
     openModal(
@@ -1137,7 +1093,6 @@
             <div class="invoice-meta-label">Sold By &amp; Dispatch</div>
             <div style="font-weight:700;">${esc(soldBy)}</div>
             <div class="muted-text">Est. Delivery: ${esc(order.estimated_delivery || "Standard Dispatch")}</div>
-            ${order.coupon_code ? `<div class="muted-text">Coupon Used: <code>${esc(order.coupon_code)}</code></div>` : ""}
           </div>
         </div>
 
@@ -1146,7 +1101,6 @@
             <tr>
               <th>Item Details</th>
               <th style="text-align:center;">Qty</th>
-              <th style="text-align:right;">MRP</th>
               <th style="text-align:right;">Rate</th>
               <th style="text-align:right;">Amount</th>
             </tr>
@@ -1161,7 +1115,6 @@
                   <div class="muted-text" style="font-size:0.78rem;">Code: ${esc(it.product_code)} · Size: ${esc(it.size)}${it.color ? ` · ${esc(it.color)}` : ""}${it.seller_shop_name ? ` · Seller: ${esc(it.seller_shop_name)}` : ""}</div>
                 </td>
                 <td style="text-align:center;">${it.quantity}</td>
-                <td style="text-align:right;" class="muted-text">${inr(it.unit_mrp)}</td>
                 <td style="text-align:right;">${inr(it.unit_effective_price)}</td>
                 <td style="text-align:right; font-weight:700;">${inr(it.line_total)}</td>
               </tr>`
@@ -1172,29 +1125,12 @@
 
         <div class="invoice-totals">
           <div class="price-breakdown" style="margin-bottom:0;">
-            <div class="price-breakdown-row"><span>Total Product MRP</span><span>${inr(order.subtotal)}</span></div>
-            ${order.product_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Catalog Discount</span><span>−${inr(order.product_discount)}</span></div>` : ""}
-            ${order.return_type_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Defect Return Discount</span><span>−${inr(order.return_type_discount)}</span></div>` : ""}
-            ${order.coupon_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>Coupon (${esc(order.coupon_code)})</span><span>−${inr(order.coupon_discount)}</span></div>` : ""}
-            ${order.upi_discount > 0 ? `<div class="price-breakdown-row" style="color:var(--green)"><span>UPI Prepaid Discount</span><span>−${inr(order.upi_discount)}</span></div>` : ""}
-            <div class="price-breakdown-row"><span>Delivery Charges</span><span>${order.delivery_fee > 0 ? inr(order.delivery_fee) : '<strong style="color:var(--green);">FREE</strong>'}</span></div>
+            <div class="price-breakdown-row"><span>Items Subtotal</span><span>${inr(order.subtotal)}</span></div>
+            <div class="price-breakdown-row"><span>Delivery Fee${addr.pincode ? ` (PIN ${esc(addr.pincode)})` : ""}</span><span>${inr(order.delivery_fee || 0)}</span></div>
             <div class="price-breakdown-row invoice-grand-row">
               <span>Grand Total (${esc(order.payment_status)})</span>
               <span>${inr(order.total_payable)}</span>
             </div>
-            ${
-              totalSavings > 0
-                ? `<div class="savings-banner" style="margin-top:8px; margin-bottom:0;">🎉 Total Saved on This Bill: ${inr(totalSavings)}</div>`
-                : ""
-            }
-            ${
-              order.is_resell
-                ? `<div class="price-breakdown-row" style="margin-top:8px; color:var(--brand-dark); font-weight:700;">
-                    <span>Resell Margin (+${inr(order.resell_margin_total)}) · Customer Total</span>
-                    <span>${inr(Number(order.total_payable) + Number(order.resell_margin_total))}</span>
-                  </div>`
-                : ""
-            }
           </div>
         </div>
 
@@ -1269,7 +1205,6 @@
               <span class="muted-text"> · ${esc(o.created_at.slice(0, 10))} · ${esc(o.payment_method)} (${esc(o.payment_status)})</span>
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
-              ${o.is_resell ? `<span class="delivery-pill" style="background:var(--brand-soft); color:var(--brand-dark);">Resell Profit: +${inr(o.resell_margin_total)}</span>` : ""}
               <span class="status-pill ${esc(o.status)}">${esc(o.status)}</span>
             </div>
           </div>
@@ -1447,7 +1382,7 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-resell-preset], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-pick-coupon], [data-cancel-order], [data-pay-order], [data-copy-upi], [data-auth-tab]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-cancel-order], [data-pay-order], [data-view-bill], [data-copy-upi], [data-auth-tab]");
 
       // Simple ID-targeted actions
       const btnId = e.target.id;
@@ -1462,22 +1397,6 @@
         navigateTo("#home");
         return;
       }
-      if (btnId === "applyCouponBtn") {
-        const code = $("couponInput").value.trim().toUpperCase();
-        try {
-          state.cart = await api("/api/cart/coupon", {
-            method: "POST",
-            body: { coupon_code: code, payment_method: state.checkoutPayment },
-          });
-          state.couponCode = state.cart.coupon_code;
-          updateHeaderBadges();
-          renderCartDrawer();
-          toast(`Coupon ${state.couponCode} applied!`);
-        } catch (err) {
-          toast(err.message, "error");
-        }
-        return;
-      }
       if (btnId === "openCheckoutBtn") {
         await openCheckoutModal();
         return;
@@ -1485,7 +1404,14 @@
       if (btnId === "toggleNewAddrBtn") {
         $("savedAddrList").classList.toggle("hidden");
         $("newAddrForm").classList.toggle("hidden");
-        e.target.textContent = $("newAddrForm").classList.contains("hidden") ? "+ Add New Address" : "Use Saved Address";
+        const showingNew = !$("newAddrForm").classList.contains("hidden");
+        e.target.textContent = showingNew ? "Use Saved Address" : "+ Add New Address";
+        if (showingNew) {
+          await syncCheckoutPricingUI($("addrPincode")?.value.trim() || "");
+        } else {
+          const picked = (state.savedAddresses || []).find((a) => a.id === Number(state.selectedAddressId));
+          await syncCheckoutPricingUI(picked?.pincode || "");
+        }
         return;
       }
       if (btnId === "placeOrderBtn") {
@@ -1493,7 +1419,7 @@
         return;
       }
       if (btnId === "detailAddCartBtn" || btnId === "detailBuyNowBtn") {
-        const { data, size, color, returnType, resellEnabled, resellMargin } = state.detail;
+        const { data, size, color, returnType } = state.detail;
         try {
           state.cart = await api("/api/cart", {
             method: "POST",
@@ -1503,7 +1429,6 @@
               color,
               return_type: returnType,
               quantity: 1,
-              resell_margin: resellEnabled ? resellMargin : 0,
             },
           });
           updateHeaderBadges();
@@ -1538,22 +1463,19 @@
         $("pincodeResult").innerHTML = `<span class="muted-text">Checking delivery for ${esc(pin)}...</span>`;
         try {
           const info = await resolvePincodeDetails(pin);
+          state.deliveryPincode = info.pincode;
+          if (state.cart?.items?.length) {
+            await refreshCart(state.checkoutPayment, info.pincode);
+          }
           const covers =
             Array.isArray(info.post_offices) && info.post_offices.length > 1
               ? `<div class="muted-text" style="margin-top:4px; font-size:12px;">Post Offices: ${esc(info.post_offices.join(", "))}</div>`
               : "";
-          $("pincodeResult").innerHTML = `<span style="color:var(--green); font-weight:700;">✔ Deliverable to ${esc(info.region)} (${esc(info.pincode)})</span> — Free Delivery by <strong>${esc(info.estimated_date)}</strong> · COD Available${covers}`;
+          const feeLabel = Number(info.delivery_fee || 0) > 0 ? `${inr(info.delivery_fee)} (${esc(info.delivery_zone || "Standard")})` : "FREE";
+          $("pincodeResult").innerHTML = `<span style="color:var(--green); font-weight:700;">✔ Deliverable to ${esc(info.region)} (${esc(info.pincode)})</span> — Delivery Fee: <strong>${feeLabel}</strong> · Est. by <strong>${esc(info.estimated_date)}</strong> · COD Available${covers}`;
         } catch (err) {
           $("pincodeResult").innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
         }
-        return;
-      }
-      if (btnId === "copyResellPitchBtn") {
-        const p = state.detail.data.product;
-        const custPrice = p.price + Number(state.detail.resellMargin || 0);
-        const text = `✨ *${p.title}*\n💰 Price: ${inr(custPrice)} (Free Delivery + COD Available)\n📏 Sizes: ${(p.sizes || []).join(", ")}\n🧵 Fabric: ${p.fabric}\nReply to book yours today!`;
-        navigator.clipboard?.writeText(text).catch(() => {});
-        toast("WhatsApp catalog pitch copied!");
         return;
       }
       if (btnId === "followSellerBtn") {
@@ -1710,11 +1632,6 @@
         renderProductDetail();
         return;
       }
-      if (target.dataset.resellPreset) {
-        state.detail.resellMargin = Number(target.dataset.resellPreset);
-        renderProductDetail();
-        return;
-      }
       if (target.dataset.helpfulReview) {
         const rid = target.dataset.helpfulReview;
         const res = await api(`/api/reviews/${rid}/helpful`, { method: "POST", body: {} });
@@ -1759,21 +1676,6 @@
         }
         return;
       }
-      if (target.dataset.pickCoupon) {
-        const code = target.dataset.pickCoupon;
-        try {
-          state.cart = await api("/api/cart/coupon", {
-            method: "POST",
-            body: { coupon_code: code, payment_method: state.checkoutPayment },
-          });
-          state.couponCode = state.cart.coupon_code;
-          renderCartDrawer();
-          toast(`Coupon ${state.couponCode} applied!`);
-        } catch (err) {
-          toast(err.message, "error");
-        }
-        return;
-      }
       if (target.dataset.copyUpi) {
         navigator.clipboard?.writeText(target.dataset.copyUpi).catch(() => {});
         toast("UPI ID copied!");
@@ -1810,38 +1712,20 @@
 
     // Dynamic input / change handlers
     document.addEventListener("change", async (e) => {
-      if (e.target.id === "resellToggle") {
-        state.detail.resellEnabled = e.target.checked;
-        renderProductDetail();
-      }
       if (e.target.name === "selectedAddress") {
         state.selectedAddressId = Number(e.target.value);
         document.querySelectorAll("#savedAddrList .return-option-card").forEach((el) => {
           el.classList.toggle("active", el.querySelector("input").checked);
         });
+        const picked = (state.savedAddresses || []).find((a) => a.id === state.selectedAddressId);
+        await syncCheckoutPricingUI(picked?.pincode || "");
       }
       if (e.target.name === "payMethod") {
         state.checkoutPayment = e.target.value;
         document.querySelectorAll("[name='payMethod']").forEach((radio) => {
           radio.closest(".return-option-card").classList.toggle("active", radio.checked);
         });
-        await refreshCart(state.checkoutPayment);
-        if (state.cart) {
-          const bdEl = $("checkoutPriceBreakdown");
-          if (bdEl) bdEl.innerHTML = renderCheckoutBreakdownHtml(state.cart);
-          const upiBox = $("checkoutUpiBox");
-          if (upiBox) {
-            upiBox.classList.toggle("hidden", state.checkoutPayment !== "UPI");
-            upiBox.innerHTML = state.checkoutPayment === "UPI" ? renderCheckoutUpiHtml(state.cart) : "";
-          }
-          const btn = $("placeOrderBtn");
-          if (btn) {
-            btn.textContent =
-              state.checkoutPayment === "UPI"
-                ? `Proceed to Pay · ${inr(state.cart.total_payable)}`
-                : `Place Order · ${inr(state.cart.total_payable)}`;
-          }
-        }
+        await syncCheckoutPricingUI();
       }
     });
 
@@ -1853,12 +1737,6 @@
     });
 
     document.addEventListener("input", async (e) => {
-      if (e.target.id === "resellCustomInput") {
-        state.detail.resellMargin = Math.max(0, Number(e.target.value || 0));
-        const p = state.detail.data.product;
-        $("resellCustomerPrice").textContent = inr(p.price + state.detail.resellMargin);
-        $("resellProfitPill").textContent = `Your Profit: ${inr(state.detail.resellMargin)}`;
-      }
       if (e.target.id === "addrCity" || e.target.id === "addrState") {
         delete e.target.dataset.autofilled;
       }
@@ -1867,6 +1745,7 @@
         const hint = ensureAddrPincodeHint(e.target);
         if (pin.length < 6) {
           if (hint) hint.innerHTML = "";
+          if (state.deliveryPincode) await syncCheckoutPricingUI("");
           return;
         }
         if (!/^[1-9]\d{5}$/.test(pin)) {
@@ -1887,7 +1766,9 @@
             stateEl.value = info.state;
             stateEl.dataset.autofilled = "1";
           }
-          if (hint) hint.innerHTML = `<span style="color:var(--green);">✔ ${esc(info.region)}</span>`;
+          await syncCheckoutPricingUI(pin);
+          const feeNote = Number(info.delivery_fee || 0) > 0 ? ` · Delivery Fee: ${inr(info.delivery_fee)}` : "";
+          if (hint) hint.innerHTML = `<span style="color:var(--green);">✔ ${esc(info.region)}${esc(feeNote)}</span>`;
         } catch (err) {
           if ($("addrPincode")?.value.trim() !== pin) return;
           if (hint) hint.innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
@@ -2078,7 +1959,6 @@
     const newFormVisible = !$("newAddrForm").classList.contains("hidden");
     const body = {
       payment_method: state.checkoutPayment,
-      coupon_code: state.couponCode,
     };
 
     if (newFormVisible) {
@@ -2102,7 +1982,6 @@
     try {
       const res = await api("/api/orders", { method: "POST", body });
       const order = res.order;
-      state.couponCode = "";
       await refreshCart();
       await loadProducts();
 
@@ -2121,9 +2000,9 @@
           <div class="detail-card" style="text-align:left; background:#fafafc; margin-bottom:18px;">
             <div class="price-breakdown" style="margin-bottom:0;">
               <div class="price-breakdown-row"><span>Payment Method</span><strong>${esc(order.payment_method)} (${esc(order.payment_status)})</strong></div>
+              <div class="price-breakdown-row"><span>Delivery Fee</span><strong>${inr(order.delivery_fee || 0)}</strong></div>
               <div class="price-breakdown-row"><span>Total Amount</span><strong>${inr(order.total_payable)}</strong></div>
               <div class="price-breakdown-row"><span>Estimated Delivery</span><strong>${esc(order.estimated_delivery)}</strong></div>
-              ${order.is_resell ? `<div class="price-breakdown-row" style="color:var(--brand-dark);"><span>Resell Margin Earned</span><strong>+${inr(order.resell_margin_total)}</strong></div>` : ""}
             </div>
           </div>
           <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
