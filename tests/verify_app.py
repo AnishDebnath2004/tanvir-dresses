@@ -558,6 +558,73 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(buyer_order["order"]["status"], "Delivered")
         self.assertEqual(buyer_order["order"]["payment_status"], "Paid")
 
+        # Create a 0-stock item & low-stock item to verify stock valuation and alert stats
+        st, zero_prod = supplier.request(
+            "POST",
+            "/api/supplier/products",
+            {
+                "title": "Out of Stock Clutch",
+                "category_slug": "women-western",
+                "subcategory": "Dresses",
+                "description": "Limited edition zero-stock check.",
+                "price": 250,
+                "mrp": 500,
+                "stock": 0,
+            },
+        )
+        self.assertEqual(st, 201)
+        st, low_prod = supplier.request(
+            "POST",
+            "/api/supplier/products",
+            {
+                "title": "Low Stock Kurti",
+                "category_slug": "women-ethnic",
+                "subcategory": "Kurtis",
+                "description": "Low stock threshold check.",
+                "price": 400,
+                "mrp": 800,
+                "stock": 6,
+            },
+        )
+        self.assertEqual(st, 201)
+
+        # Supplier dashboard exposes full customer address/phone, payment_status, stock valuation & txn totals
+        st, dash = supplier.request("GET", "/api/supplier/dashboard")
+        self.assertEqual(st, 200)
+        stats = dash["stats"]
+        self.assertEqual(stats["low_stock_threshold"], 10)
+        self.assertEqual(stats["out_of_stock_count"], 1)
+        self.assertEqual(stats["low_stock_count"], 1)  # Low Stock Kurti (6); first item had stock 11
+        self.assertEqual(stats["total_stock_units"], 11 + 0 + 6)
+        self.assertEqual(stats["inventory_value"], (11 * 329) + (6 * 400))
+        self.assertEqual(stats["cod_revenue"], 329)
+        self.assertEqual(stats["paid_revenue"], 329)
+        self.assertEqual(stats["pending_payment_revenue"], 0)
+
+        self.assertEqual(len(dash["orders"]), 1)
+        sup_ord = dash["orders"][0]
+        self.assertEqual(sup_ord["payment_method"], "COD")
+        self.assertEqual(sup_ord["payment_status"], "Paid")
+        self.assertEqual(sup_ord["customer_phone"], "9844556677")
+        self.assertEqual(sup_ord["color"], "Rose Pink")
+        self.assertEqual(sup_ord["shipping_address"]["house"], "22 MG Road")
+        self.assertEqual(sup_ord["shipping_address"]["street"], "Indiranagar")
+        self.assertEqual(sup_ord["shipping_address"]["pincode"], "560038")
+        self.assertEqual(sup_ord["shipping_address"]["state"], "Karnataka")
+        self.assertEqual(sup_ord["order_delivery_fee"], 40)
+        self.assertAlmostEqual(sup_ord["order_packaging_fee"], 21.75)
+        self.assertGreaterEqual(len(sup_ord["tracking_steps"]), 4)
+
+        # Verify Supplier Studio HTML/JS/CSS serve cleanly and contain new reporting UI hooks
+        st_sup_html, sup_html_bytes = HttpClient(self.base_url).request("GET", "/supplier")
+        self.assertEqual(st_sup_html, 200)
+        self.assertIn(b"printReportRoot", sup_html_bytes)
+        st_sup_js, sup_js_bytes = HttpClient(self.base_url).request("GET", "/static/js/supplier.js")
+        self.assertEqual(st_sup_js, 200)
+        self.assertIn(b"exportStockCsvBtn", sup_js_bytes)
+        self.assertIn(b"exportTxnCsvBtn", sup_js_bytes)
+        self.assertIn(b"openOrderDetailModal", sup_js_bytes)
+
     def test_06_vercel_entrypoint_and_rewrite_dispatch(self) -> None:
         from http.server import BaseHTTPRequestHandler
         from api.index import handler
@@ -818,6 +885,15 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         st, confirmed = buyer.request("POST", f"/api/orders/{order['id']}/confirm-payment", {})
         self.assertEqual(st, 200)
         self.assertEqual(confirmed["order"]["payment_status"], "Paid")
+
+        st, dash_after = seller.request("GET", "/api/supplier/dashboard")
+        self.assertEqual(st, 200)
+        self.assertEqual(dash_after["stats"]["upi_revenue"], 200)
+        self.assertEqual(dash_after["stats"]["paid_revenue"], 200)
+        self.assertEqual(dash_after["orders"][0]["payment_status"], "Paid")
+        self.assertEqual(dash_after["orders"][0]["customer_phone"], "9811122233")
+        self.assertEqual(dash_after["orders"][0]["shipping_address"]["pincode"], "700029")
+        self.assertEqual(dash_after["orders"][0]["shipping_address"]["house"], "14 Lake Road")
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1365,18 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                 self.assertEqual(mongo_db["products"].find_one({"id": pid})["stock"], 3)
                 self.assertNotIn(f"tanvir:cart:user:{buyer_uid}", upstash.kv)
                 self.assertIn("pa=meerasilks@okicici", ord_res["order"]["upi_payment"]["upi_uri"])
+
+                # Seller dashboard works cleanly with Supabase + MongoDB cloud stack
+                st, sup_dash, _ = api_handlers.handle_api_request(
+                    "GET", "/api/supplier/dashboard", "", sup_cookie_hdr, None, db_path=tmp_db
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(sup_dash["stats"]["upi_revenue"], 599 * 2)
+                self.assertEqual(sup_dash["stats"]["pending_payment_revenue"], 599 * 2)
+                self.assertEqual(sup_dash["stats"]["low_stock_count"], 1)
+                self.assertEqual(sup_dash["orders"][0]["payment_status"], "Pending UPI")
+                self.assertEqual(sup_dash["orders"][0]["customer_phone"], "9811122233")
+                self.assertEqual(sup_dash["orders"][0]["shipping_address"]["pincode"], "700091")
 
 
 if __name__ == "__main__":

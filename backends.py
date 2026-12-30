@@ -829,6 +829,11 @@ class SupabaseUserOrderStore:
             merged["payment_method"] = parent["payment_method"]
             merged["payment_status"] = parent["payment_status"]
             merged["shipping_address_json"] = parent["shipping_address_json"]
+            merged["estimated_delivery"] = parent.get("estimated_delivery", "")
+            merged["delivery_fee"] = int(parent.get("delivery_fee") or 0)
+            merged["packaging_fee"] = round(float(parent.get("packaging_fee") or 0), 2)
+            merged["total_payable"] = round(float(parent.get("total_payable") or 0), 2)
+            merged["tracking_steps_json"] = parent.get("tracking_steps_json", "[]")
             merged["created_at"] = parent["created_at"]
             out.append(merged)
         return out
@@ -1308,7 +1313,9 @@ class SqliteUserOrderStore:
         rows = self.conn.execute(
             """
             SELECT oi.*, o.order_number, o.status AS order_status, o.customer_name, o.customer_phone,
-                   o.payment_method, o.payment_status, o.shipping_address_json, o.created_at
+                   o.payment_method, o.payment_status, o.shipping_address_json,
+                   o.estimated_delivery, o.delivery_fee, o.packaging_fee, o.total_payable,
+                   o.tracking_steps_json, o.created_at
             FROM order_items oi
             JOIN orders o ON o.id = oi.order_id
             WHERE oi.seller_id = ?

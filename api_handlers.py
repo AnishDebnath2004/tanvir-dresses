@@ -349,6 +349,7 @@ COUPONS = {
 
 ORDER_STATUS_FLOW = ["Placed", "Packed", "Shipped", "Delivered"]
 PACKAGING_FEE = 21.75
+LOW_STOCK_THRESHOLD = 10
 PINCODE_RE = re.compile(r"^[1-9][0-9]{5}$")
 PHONE_RE = re.compile(r"^[6-9][0-9]{9}$")
 UPI_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@[a-zA-Z0-9]{2,32}$")
@@ -822,6 +823,55 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
             }
             for it in items
         ],
+    }
+
+
+def _serialize_supplier_order_row(r: dict[str, Any]) -> dict[str, Any]:
+    """Format a seller-scoped order item joined with full customer & payment metadata."""
+    shipping_addr = _json_loads(r.get("shipping_address_json"), {})
+    if not isinstance(shipping_addr, dict):
+        shipping_addr = {}
+    customer_phone = str(r.get("customer_phone") or shipping_addr.get("phone") or "")
+    return {
+        "id": int(r["id"]),
+        "order_id": int(r["order_id"]),
+        "order_number": r["order_number"],
+        "order_status": str(r.get("order_status") or r["item_status"]),
+        "product_id": int(r["product_id"]),
+        "product_title": r["product_title"],
+        "product_code": r["product_code"],
+        "product_image": r["product_image"],
+        "size": r["size"],
+        "color": r["color"],
+        "return_type": str(r.get("return_type") or ""),
+        "quantity": int(r["quantity"]),
+        "unit_price": int(r.get("unit_price") or r["line_total"]),
+        "unit_mrp": int(r.get("unit_mrp") or r.get("unit_price") or r["line_total"]),
+        "unit_effective_price": int(r.get("unit_effective_price") or r.get("unit_price") or r["line_total"]),
+        "line_total": int(r["line_total"]),
+        "item_status": r["item_status"],
+        "customer_name": r["customer_name"],
+        "customer_phone": customer_phone,
+        "shipping_city": str(shipping_addr.get("city") or ""),
+        "shipping_address": {
+            "full_name": str(shipping_addr.get("full_name") or r["customer_name"] or ""),
+            "phone": str(shipping_addr.get("phone") or customer_phone or ""),
+            "house": str(shipping_addr.get("house") or ""),
+            "street": str(shipping_addr.get("street") or ""),
+            "landmark": str(shipping_addr.get("landmark") or ""),
+            "pincode": str(shipping_addr.get("pincode") or ""),
+            "city": str(shipping_addr.get("city") or ""),
+            "state": str(shipping_addr.get("state") or ""),
+            "address_type": str(shipping_addr.get("address_type") or "Home"),
+        },
+        "payment_method": r["payment_method"],
+        "payment_status": str(r.get("payment_status") or ""),
+        "order_delivery_fee": int(r.get("delivery_fee") or 0),
+        "order_packaging_fee": round(float(r.get("packaging_fee") or 0), 2),
+        "order_total_payable": round(float(r.get("total_payable") or 0), 2),
+        "estimated_delivery": str(r.get("estimated_delivery") or ""),
+        "tracking_steps": _json_loads(r.get("tracking_steps_json"), []),
+        "created_at": r["created_at"],
     }
 
 
@@ -1625,31 +1675,10 @@ def _dispatch_api_request(
                 ]
 
                 order_rows = store.users_orders.list_supplier_order_rows(user["id"])
-                seller_orders = [
-                    {
-                        "id": int(r["id"]),
-                        "order_id": int(r["order_id"]),
-                        "order_number": r["order_number"],
-                        "product_id": int(r["product_id"]),
-                        "product_title": r["product_title"],
-                        "product_code": r["product_code"],
-                        "product_image": r["product_image"],
-                        "size": r["size"],
-                        "color": r["color"],
-                        "quantity": int(r["quantity"]),
-                        "line_total": int(r["line_total"]),
-                        "item_status": r["item_status"],
-                        "customer_name": r["customer_name"],
-                        "payment_method": r["payment_method"],
-                        "shipping_city": _json_loads(r["shipping_address_json"], {}).get("city", ""),
-                        "created_at": r["created_at"],
-                    }
-                    for r in order_rows
-                ]
+                seller_orders = [_serialize_supplier_order_row(r) for r in order_rows]
 
-                revenue = sum(
-                    it["line_total"] for it in seller_orders if it["item_status"] != "Cancelled"
-                )
+                non_cancelled = [it for it in seller_orders if it["item_status"] != "Cancelled"]
+                revenue = sum(it["line_total"] for it in non_cancelled)
                 pending = sum(
                     1 for it in seller_orders if it["item_status"] in ("Placed", "Packed", "Shipped")
                 )
@@ -1680,6 +1709,18 @@ def _dispatch_api_request(
                             "pending_orders": pending,
                             "shop_rating": user["shop_rating"],
                             "shop_followers": user["shop_followers"],
+                            "low_stock_threshold": LOW_STOCK_THRESHOLD,
+                            "total_stock_units": sum(int(p["stock"]) for p in products),
+                            "inventory_value": sum(int(p["price"]) * int(p["stock"]) for p in products),
+                            "inventory_mrp_value": sum(int(p["mrp"]) * int(p["stock"]) for p in products),
+                            "low_stock_count": sum(1 for p in products if 0 < int(p["stock"]) <= LOW_STOCK_THRESHOLD),
+                            "out_of_stock_count": sum(1 for p in products if int(p["stock"]) == 0),
+                            "upi_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "UPI"),
+                            "cod_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "COD"),
+                            "card_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "CARD"),
+                            "paid_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_status"] == "Paid"),
+                            "pending_payment_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_status"] != "Paid"),
+                            "cancelled_revenue": sum(it["line_total"] for it in seller_orders if it["item_status"] == "Cancelled"),
                         },
                         "seller": user,
                         "upi_preview_qr": upi_preview_qr,

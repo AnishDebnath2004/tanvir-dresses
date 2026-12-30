@@ -9,7 +9,13 @@
     authTab: "login",
     catalogFilter: "all",
     catalogQuery: "",
+    lowStockThreshold: 10,
     orderFilter: "all",
+    txnMethodFilter: "all",
+    txnPayStatusFilter: "all",
+    txnDateFrom: "",
+    txnDateTo: "",
+    txnQuery: "",
     pendingUpload: null,
   };
 
@@ -24,8 +30,96 @@
       .replace(/'/g, "&#39;");
   }
 
-  function inr(num) {
-    return "₹" + Number(num || 0).toLocaleString("en-IN");
+  function inr(num, forceDecimals = false) {
+    const n = Number(num || 0);
+    if (forceDecimals || !Number.isInteger(n)) {
+      return "₹" + n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    return "₹" + n.toLocaleString("en-IN");
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    });
+  }
+
+  function isoDatePart(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function todayIsoDate() {
+    return isoDatePart(new Date().toISOString());
+  }
+
+  function statusClass(val) {
+    return String(val || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  }
+
+  function stockStatusMeta(stock, threshold = state.lowStockThreshold) {
+    const qty = Number(stock || 0);
+    if (qty <= 0) return { key: "out", label: "Out of Stock", css: "OutOfStock" };
+    if (qty <= threshold) return { key: "low", label: `Low Stock (${qty})`, css: "LowStock" };
+    return { key: "ok", label: "In Stock", css: "InStock" };
+  }
+
+  function formatFullAddress(o) {
+    const a = o.shipping_address || {};
+    const line1 = [a.house, a.street].filter(Boolean).join(", ");
+    const line2 = a.landmark ? `Near ${a.landmark}` : "";
+    const line3 = [a.city || o.shipping_city, a.state].filter(Boolean).join(", ");
+    const pin = a.pincode ? `PIN: ${a.pincode}` : "";
+    return {
+      recipient: a.full_name || o.customer_name || "Customer",
+      phone: a.phone || o.customer_phone || "",
+      addressType: a.address_type || "Home",
+      line1,
+      line2,
+      line3: [line3, pin].filter(Boolean).join(" — "),
+    };
+  }
+
+  function csvCell(val) {
+    let s = String(val ?? "");
+    if (/^[=+@]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+
+  function downloadCsv(filename, headers, rows) {
+    const lines = [headers.map(csvCell).join(",")];
+    rows.forEach((row) => {
+      lines.push(row.map(csvCell).join(","));
+    });
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function printHtmlDocument(html) {
+    const root = $("printReportRoot");
+    if (!root) return;
+    root.innerHTML = html;
+    window.print();
   }
 
   function toast(message, type = "success") {
@@ -54,14 +148,16 @@
     return data;
   }
 
-  function openModal(title, html) {
+  function openModal(title, html, wide = false) {
     $("modalTitle").textContent = title;
     $("modalBody").innerHTML = html;
+    $("modalDialog")?.classList.toggle("wide", Boolean(wide));
     $("modalBackdrop").classList.remove("hidden");
   }
 
   function closeModal() {
     $("modalBackdrop").classList.add("hidden");
+    $("modalDialog")?.classList.remove("wide");
     $("modalBody").innerHTML = "";
   }
 
@@ -72,7 +168,11 @@
       state.categories = cats.categories || [];
 
       if (state.user && state.user.role === "supplier") {
+        const hadDashboard = Boolean(state.dashboard);
         state.dashboard = await api("/api/supplier/dashboard");
+        if (!hadDashboard && state.dashboard?.stats?.low_stock_threshold != null) {
+          state.lowStockThreshold = Number(state.dashboard.stats.low_stock_threshold);
+        }
         renderWorkspace();
       } else {
         state.dashboard = null;
@@ -228,17 +328,521 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Stock & Transaction Aggregation Helpers
+  // ---------------------------------------------------------------------------
+  function computeStockSummary(products, threshold = state.lowStockThreshold) {
+    let activeCount = 0;
+    let totalUnits = 0;
+    let inventoryValue = 0;
+    let inventoryMrpValue = 0;
+    let lowStockCount = 0;
+    let outOfStockCount = 0;
+
+    products.forEach((p) => {
+      const stock = Math.max(0, Number(p.stock || 0));
+      const price = Number(p.price || 0);
+      const mrp = Number(p.mrp || price);
+      if (p.is_active) activeCount += 1;
+      totalUnits += stock;
+      inventoryValue += price * stock;
+      inventoryMrpValue += mrp * stock;
+      if (stock <= 0) outOfStockCount += 1;
+      else if (stock <= threshold) lowStockCount += 1;
+    });
+
+    return {
+      totalSkus: products.length,
+      activeCount,
+      totalUnits,
+      inventoryValue,
+      inventoryMrpValue,
+      lowStockCount,
+      outOfStockCount,
+      alertCount: lowStockCount + outOfStockCount,
+    };
+  }
+
+  function getFilteredProducts(dash) {
+    const q = state.catalogQuery.trim().toLowerCase();
+    const threshold = state.lowStockThreshold;
+    return dash.products.filter((p) => {
+      const stock = Number(p.stock || 0);
+      if (state.catalogFilter === "active" && !p.is_active) return false;
+      if (state.catalogFilter === "paused" && p.is_active) return false;
+      if (state.catalogFilter === "low_stock" && !(stock > 0 && stock <= threshold)) return false;
+      if (state.catalogFilter === "out_of_stock" && stock > 0) return false;
+      if (q && !`${p.title} ${p.code} ${p.category_slug} ${p.subcategory}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  function computeTransactionSummary(orders) {
+    let nonCancelledCount = 0;
+    let grossRevenue = 0;
+    let paidRevenue = 0;
+    let pendingRevenue = 0;
+    let upiRevenue = 0;
+    let codRevenue = 0;
+    let cardRevenue = 0;
+    let cancelledCount = 0;
+    let cancelledRevenue = 0;
+
+    orders.forEach((o) => {
+      const amt = Number(o.line_total || 0);
+      if (o.item_status === "Cancelled") {
+        cancelledCount += 1;
+        cancelledRevenue += amt;
+        return;
+      }
+      nonCancelledCount += 1;
+      grossRevenue += amt;
+      if (o.payment_status === "Paid") paidRevenue += amt;
+      else pendingRevenue += amt;
+      if (o.payment_method === "UPI") upiRevenue += amt;
+      else if (o.payment_method === "COD") codRevenue += amt;
+      else cardRevenue += amt;
+    });
+
+    return {
+      count: orders.length,
+      nonCancelledCount,
+      grossRevenue,
+      paidRevenue,
+      pendingRevenue,
+      upiRevenue,
+      codRevenue,
+      cardRevenue,
+      cancelledCount,
+      cancelledRevenue,
+    };
+  }
+
+  function getFilteredTransactions(dash) {
+    const q = state.txnQuery.trim().toLowerCase();
+    return dash.orders.filter((o) => {
+      if (state.txnMethodFilter !== "all" && o.payment_method !== state.txnMethodFilter) return false;
+      if (state.txnPayStatusFilter !== "all" && o.payment_status !== state.txnPayStatusFilter) return false;
+      const dPart = isoDatePart(o.created_at);
+      if (state.txnDateFrom && dPart && dPart < state.txnDateFrom) return false;
+      if (state.txnDateTo && dPart && dPart > state.txnDateTo) return false;
+      if (
+        q &&
+        !`${o.order_number} ${o.product_title} ${o.product_code} ${o.customer_name} ${o.customer_phone || ""} ${o.shipping_city}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  function exportStockCsv(dash) {
+    const rows = getFilteredProducts(dash);
+    const threshold = state.lowStockThreshold;
+    const summary = computeStockSummary(rows, threshold);
+    const headers = [
+      "SKU Code",
+      "Product Title",
+      "Category",
+      "Subcategory",
+      "Selling Price (INR)",
+      "MRP (INR)",
+      "Stock Qty",
+      "Stock Alert Status",
+      "Listing Status",
+      "Stock Value at Selling Price (INR)",
+      "Stock Value at MRP (INR)",
+    ];
+    const dataRows = rows.map((p) => {
+      const qty = Math.max(0, Number(p.stock || 0));
+      const statusLabel = qty <= 0 ? "Out of Stock" : qty <= threshold ? `Low Stock (<= ${threshold})` : "In Stock";
+      return [
+        p.code,
+        p.title,
+        p.category_slug,
+        p.subcategory,
+        p.price,
+        p.mrp,
+        qty,
+        statusLabel,
+        p.is_active ? "Active" : "Paused",
+        Number(p.price || 0) * qty,
+        Number(p.mrp || p.price || 0) * qty,
+      ];
+    });
+    dataRows.push([
+      "TOTAL",
+      `${summary.totalSkus} SKUs (${summary.activeCount} Active)`,
+      "",
+      "",
+      "",
+      "",
+      summary.totalUnits,
+      `${summary.lowStockCount} Low / ${summary.outOfStockCount} Out`,
+      "",
+      summary.inventoryValue,
+      summary.inventoryMrpValue,
+    ]);
+    downloadCsv(`tanvir-dresses-stock-report-${todayIsoDate()}.csv`, headers, dataRows);
+    toast(`Downloaded Stock Report CSV (${rows.length} SKUs).`);
+  }
+
+  function printStockPdf(dash) {
+    const rows = getFilteredProducts(dash);
+    const threshold = state.lowStockThreshold;
+    const summary = computeStockSummary(rows, threshold);
+    const shop = dash.seller?.shop_name || state.user.shop_name || state.user.name;
+
+    printHtmlDocument(`
+      <div class="print-header">
+        <div>
+          <h1>TANVIR DRESSES — Stock &amp; Inventory Report</h1>
+          <div>Seller: <strong>${esc(shop)}</strong> (${esc(dash.seller?.shop_city || state.user.shop_city || "")})</div>
+        </div>
+        <div class="print-meta">
+          <div>Generated: ${esc(fmtDateTime(new Date().toISOString()))}</div>
+          <div>Filter: ${esc(state.catalogFilter)} · Low-Stock Threshold: &le; ${threshold}</div>
+        </div>
+      </div>
+
+      <div class="print-kpi-row">
+        <div class="print-kpi"><span>Total SKUs</span><strong>${summary.totalSkus} (${summary.activeCount} active)</strong></div>
+        <div class="print-kpi"><span>Total Stock Units</span><strong>${summary.totalUnits}</strong></div>
+        <div class="print-kpi"><span>Inventory Value (Selling)</span><strong>${esc(inr(summary.inventoryValue))}</strong></div>
+        <div class="print-kpi"><span>Low / Out Alerts</span><strong>${summary.lowStockCount} Low / ${summary.outOfStockCount} Out</strong></div>
+      </div>
+
+      <table class="print-table">
+        <thead>
+          <tr>
+            <th>SKU</th><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock</th><th>Alert</th><th>Status</th><th>Stock Value</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            rows.length
+              ? rows
+                  .map((p) => {
+                    const qty = Math.max(0, Number(p.stock || 0));
+                    const st = stockStatusMeta(qty, threshold);
+                    return `
+                      <tr>
+                        <td>${esc(p.code)}</td>
+                        <td><strong>${esc(p.title)}</strong><br/>${esc(p.subcategory)}</td>
+                        <td>${esc(p.category_slug)}</td>
+                        <td>${esc(inr(p.price))} / ${esc(inr(p.mrp))}</td>
+                        <td>${qty}</td>
+                        <td>${esc(st.label)}</td>
+                        <td>${p.is_active ? "Active" : "Paused"}</td>
+                        <td>${esc(inr(Number(p.price || 0) * qty))}</td>
+                      </tr>`;
+                  })
+                  .join("")
+              : `<tr><td colspan="8">No matching catalog products.</td></tr>`
+          }
+        </tbody>
+      </table>
+    `);
+  }
+
+  function exportTransactionsCsv(dash) {
+    const rows = getFilteredTransactions(dash);
+    const summary = computeTransactionSummary(rows);
+    const headers = [
+      "Order Date",
+      "Order #",
+      "Item Status",
+      "SKU Code",
+      "Product Title",
+      "Size",
+      "Color",
+      "Qty",
+      "Unit Effective Price (INR)",
+      "Seller Line Total (INR)",
+      "Payment Method",
+      "Payment Status",
+      "Customer Name",
+      "Customer Phone",
+      "City",
+      "PIN Code",
+      "Order Delivery Fee (INR)",
+      "Order Packaging Fee (INR)",
+      "Customer Order Total Payable (INR)",
+    ];
+    const dataRows = rows.map((o) => {
+      const addr = formatFullAddress(o);
+      return [
+        fmtDateTime(o.created_at),
+        o.order_number,
+        o.item_status,
+        o.product_code,
+        o.product_title,
+        o.size,
+        o.color,
+        o.quantity,
+        o.unit_effective_price || o.unit_price || o.line_total,
+        o.line_total,
+        o.payment_method,
+        o.payment_status,
+        addr.recipient,
+        addr.phone,
+        o.shipping_address?.city || o.shipping_city || "",
+        o.shipping_address?.pincode || "",
+        o.order_delivery_fee ?? 0,
+        o.order_packaging_fee ?? 0,
+        o.order_total_payable ?? o.line_total,
+      ];
+    });
+    dataRows.push([
+      "SUMMARY",
+      `${summary.nonCancelledCount} Active / ${summary.cancelledCount} Cancelled`,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "Gross Revenue (Non-Cancelled)",
+      summary.grossRevenue,
+      `UPI: ${summary.upiRevenue} | COD: ${summary.codRevenue}`,
+      `Paid: ${summary.paidRevenue} | Pending: ${summary.pendingRevenue}`,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+    downloadCsv(`tanvir-dresses-transactions-${todayIsoDate()}.csv`, headers, dataRows);
+    toast(`Downloaded Transactions CSV (${rows.length} rows).`);
+  }
+
+  function printTransactionsPdf(dash) {
+    const rows = getFilteredTransactions(dash);
+    const summary = computeTransactionSummary(rows);
+    const shop = dash.seller?.shop_name || state.user.shop_name || state.user.name;
+    const rangeLabel =
+      state.txnDateFrom || state.txnDateTo
+        ? `${state.txnDateFrom || "Start"} to ${state.txnDateTo || "Today"}`
+        : "All Dates";
+
+    printHtmlDocument(`
+      <div class="print-header">
+        <div>
+          <h1>TANVIR DRESSES — Transactions &amp; Payout Statement</h1>
+          <div>Seller: <strong>${esc(shop)}</strong> · UPI: <code>${esc(dash.seller?.upi_id || "Not set")}</code></div>
+        </div>
+        <div class="print-meta">
+          <div>Generated: ${esc(fmtDateTime(new Date().toISOString()))}</div>
+          <div>Period: ${esc(rangeLabel)} · Method: ${esc(state.txnMethodFilter)} · Pay Status: ${esc(state.txnPayStatusFilter)}</div>
+        </div>
+      </div>
+
+      <div class="print-kpi-row">
+        <div class="print-kpi"><span>Gross Revenue (0% Fee)</span><strong>${esc(inr(summary.grossRevenue))}</strong></div>
+        <div class="print-kpi"><span>Paid / Verified</span><strong>${esc(inr(summary.paidRevenue))}</strong></div>
+        <div class="print-kpi"><span>UPI vs COD</span><strong>${esc(inr(summary.upiRevenue))} / ${esc(inr(summary.codRevenue))}</strong></div>
+        <div class="print-kpi"><span>Pending / Cancelled</span><strong>${esc(inr(summary.pendingRevenue))} / ${esc(inr(summary.cancelledRevenue))}</strong></div>
+      </div>
+
+      <table class="print-table">
+        <thead>
+          <tr>
+            <th>Date</th><th>Order #</th><th>Product &amp; Variant</th><th>Customer</th><th>Method</th><th>Pay Status</th><th>Order Status</th><th>Line Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            rows.length
+              ? rows
+                  .map(
+                    (o) => `
+                      <tr>
+                        <td>${esc(fmtDateTime(o.created_at))}</td>
+                        <td><strong>${esc(o.order_number)}</strong></td>
+                        <td>${esc(o.product_title)} (${esc(o.product_code)})<br/>${esc(o.size)} · ${esc(o.color)} × ${o.quantity}</td>
+                        <td>${esc(o.customer_name)}<br/>${esc(o.shipping_city)}</td>
+                        <td>${esc(o.payment_method)}</td>
+                        <td>${esc(o.payment_status)}</td>
+                        <td>${esc(o.item_status)}</td>
+                        <td><strong>${esc(inr(o.line_total))}</strong></td>
+                      </tr>`
+                  )
+                  .join("")
+              : `<tr><td colspan="8">No transactions match these filters.</td></tr>`
+          }
+        </tbody>
+      </table>
+    `);
+  }
+
+  function printOrderShippingSlip(o) {
+    const addr = formatFullAddress(o);
+    const seller = state.dashboard?.seller || state.user;
+    const shop = seller.shop_name || seller.name || "TANVIR DRESSES Seller";
+    const codCollect =
+      o.payment_method === "COD" && o.payment_status !== "Paid"
+        ? `Collect on Delivery (Order Total: ${inr(o.order_total_payable || o.line_total, true)})`
+        : `${o.payment_method} (${o.payment_status || "Recorded"})`;
+
+    printHtmlDocument(`
+      <div class="print-header">
+        <div>
+          <h1>TANVIR DRESSES — Packing &amp; Shipping Slip</h1>
+          <div>Order <strong>${esc(o.order_number)}</strong> · Status: <strong>${esc(o.item_status)}</strong></div>
+        </div>
+        <div class="print-meta">
+          <div>Order Date: ${esc(fmtDateTime(o.created_at))}</div>
+          ${o.estimated_delivery ? `<div>Est. Delivery: ${esc(o.estimated_delivery)}</div>` : ""}
+        </div>
+      </div>
+
+      <div class="slip-grid">
+        <div class="slip-box">
+          <h3>Deliver To (Buyer)</h3>
+          <div><strong>${esc(addr.recipient)}</strong> (${esc(addr.addressType)})</div>
+          <div>Phone: <strong>${esc(addr.phone || "N/A")}</strong></div>
+          <div>${esc(addr.line1 || o.shipping_city)}</div>
+          ${addr.line2 ? `<div>${esc(addr.line2)}</div>` : ""}
+          <div><strong>${esc(addr.line3)}</strong></div>
+        </div>
+
+        <div class="slip-box">
+          <h3>Ship From (Seller) &amp; Payment</h3>
+          <div><strong>${esc(shop)}</strong></div>
+          <div>${esc(seller.shop_city || "Surat, Gujarat")}</div>
+          ${seller.upi_id ? `<div>Seller UPI: ${esc(seller.upi_id)}</div>` : ""}
+          <div style="margin-top:6px;"><strong>Payment:</strong> ${esc(codCollect)}</div>
+        </div>
+      </div>
+
+      <table class="print-table">
+        <thead>
+          <tr>
+            <th>SKU</th><th>Item Description</th><th>Size</th><th>Color</th><th>Qty</th><th>Unit Price</th><th>Item Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>${esc(o.product_code)}</td>
+            <td><strong>${esc(o.product_title)}</strong></td>
+            <td>${esc(o.size)}</td>
+            <td>${esc(o.color)}</td>
+            <td>${o.quantity}</td>
+            <td>${esc(inr(o.unit_effective_price || o.unit_price || o.line_total))}</td>
+            <td><strong>${esc(inr(o.line_total))}</strong></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="slip-footer">
+        <div>Order Charges — Delivery: ${esc(inr(o.order_delivery_fee || 0))} · Packaging: ${esc(inr(o.order_packaging_fee || 0, true))} · Order Payable: ${esc(inr(o.order_total_payable || o.line_total, true))}</div>
+        <div>Dispatched via TANVIR DRESSES</div>
+      </div>
+    `);
+  }
+
+  function openOrderDetailModal(o) {
+    const addr = formatFullAddress(o);
+    const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
+    const nextStatus = nextMap[o.item_status];
+    const payCls = statusClass(o.payment_status);
+    const steps = Array.isArray(o.tracking_steps) ? o.tracking_steps : [];
+
+    openModal(
+      `Order ${o.order_number} · Details & Shipping Slip`,
+      `
+      <div class="order-detail-grid">
+        <div class="detail-box">
+          <h4>Customer &amp; Delivery Address</h4>
+          <div class="address-lines">
+            <div><strong>${esc(addr.recipient)}</strong> <span class="status-pill MethodBadge">${esc(addr.addressType)}</span></div>
+            <div>📞 ${addr.phone ? `<a href="tel:${esc(addr.phone)}" style="color:var(--brand); font-weight:600;">${esc(addr.phone)}</a>` : "Not provided"}</div>
+            <div>${esc(addr.line1 || o.shipping_city || "Address unavailable")}</div>
+            ${addr.line2 ? `<div class="muted-text">${esc(addr.line2)}</div>` : ""}
+            <div><strong>${esc(addr.line3 || o.shipping_city)}</strong></div>
+          </div>
+        </div>
+
+        <div class="detail-box">
+          <h4>Payment &amp; Fulfillment Summary</h4>
+          <div class="bill-row"><span>Order Date</span><span>${esc(fmtDateTime(o.created_at))}</span></div>
+          <div class="bill-row"><span>Item Status</span><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></div>
+          <div class="bill-row"><span>Payment Method</span><span><strong>${esc(o.payment_method)}</strong></span></div>
+          <div class="bill-row"><span>Payment Status</span><span class="status-pill ${payCls}">${esc(o.payment_status || "Pending")}</span></div>
+          ${o.estimated_delivery ? `<div class="bill-row"><span>Est. Delivery</span><span>${esc(o.estimated_delivery)}</span></div>` : ""}
+        </div>
+      </div>
+
+      <div class="detail-box" style="margin-bottom:14px;">
+        <h4>Ordered Item &amp; Billing Breakdown</h4>
+        <div class="prod-cell" style="margin-bottom:10px;">
+          <img src="${esc(o.product_image)}" alt="" />
+          <div>
+            <strong>${esc(o.product_title)}</strong>
+            <div class="muted-text">SKU: ${esc(o.product_code)} · Size: <strong>${esc(o.size)}</strong> · Color: <strong>${esc(o.color)}</strong></div>
+            <div class="muted-text">Return Policy: ${o.return_type === "defect_only" ? "Wrong / Defect Only" : "All Returns"}</div>
+          </div>
+        </div>
+        <div class="bill-row"><span>Quantity × Unit Price</span><span>${o.quantity} × ${inr(o.unit_effective_price || o.unit_price || o.line_total)}</span></div>
+        <div class="bill-row total"><span>Your Item Payout (0% Commission)</span><span>${inr(o.line_total)}</span></div>
+        <div class="bill-row muted-text"><span>Customer Order Delivery Fee</span><span>${inr(o.order_delivery_fee || 0)}</span></div>
+        <div class="bill-row muted-text"><span>Customer Order Packaging Fee</span><span>${inr(o.order_packaging_fee || 0, true)}</span></div>
+        <div class="bill-row muted-text"><span>Total Customer Order Payable</span><span>${inr(o.order_total_payable || o.line_total, true)}</span></div>
+      </div>
+
+      ${
+        steps.length
+          ? `
+            <div class="detail-box">
+              <h4>Tracking Timeline</h4>
+              <div class="tracking-list">
+                ${steps
+                  .map(
+                    (st) => `
+                      <div class="tracking-step">
+                        <div><strong>${esc(st.step)}</strong> — <span class="muted-text">${esc(st.note || "")}</span></div>
+                        <span class="muted-text">${esc(fmtDateTime(st.time))}</span>
+                      </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="modal-actions-bar">
+        <button type="button" class="btn btn-outline" data-print-order-item="${o.id}">🖨 Print Packing / Shipping Slip</button>
+        <div style="display:flex; gap:8px;">
+          ${
+            nextStatus
+              ? `<button type="button" class="btn btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
+              : ""
+          }
+          <button type="button" class="btn btn-secondary" data-close-modal="1">Close</button>
+        </div>
+      </div>
+      `,
+      true
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Authenticated Seller Workspace
   // ---------------------------------------------------------------------------
   function renderWorkspace() {
     const dash = state.dashboard;
     const stats = dash.stats;
     const view = state.view;
+    const stockSummary = computeStockSummary(dash.products, state.lowStockThreshold);
     const upiId = (dash.seller && dash.seller.upi_id) || state.user.upi_id || "";
     const viewMeta = {
-      overview: { title: "Seller Overview", sub: "Monitor revenue, catalog stock, and pending dispatches." },
-      catalog: { title: "Catalog Manager", sub: "Add new dresses, upload photos, update stock, or pause listings." },
-      orders: { title: "Orders & Fulfillment", sub: "Advance customer orders from Placed through Delivered." },
+      overview: { title: "Seller Overview", sub: "Monitor revenue, catalog stock alerts, and pending dispatches." },
+      catalog: { title: "Catalog & Stock Report", sub: "Manage listings, track low-stock thresholds, and export inventory reports." },
+      orders: { title: "Orders & Fulfillment", sub: "Inspect full customer addresses, print packing slips, and update dispatch stages." },
+      transactions: { title: "Transactions & Payouts", sub: "Track payment statuses, UPI vs COD splits, dates, and export statements." },
       payments: { title: "UPI & Payouts", sub: "Upload your Seller UPI ID to generate automatic payment QR codes for buyers." },
     }[view];
 
@@ -261,12 +865,16 @@
               <span>📊 Overview</span>
             </button>
             <button type="button" class="nav-item-btn ${view === "catalog" ? "active" : ""}" data-sup-view="catalog">
-              <span>👗 Catalog</span>
-              <span class="nav-count">${dash.products.length}</span>
+              <span>👗 Catalog &amp; Stock</span>
+              <span class="nav-count ${stockSummary.alertCount > 0 ? "warn" : ""}" title="${stockSummary.alertCount} stock alerts">${stockSummary.alertCount > 0 ? `${stockSummary.alertCount} ⚠` : dash.products.length}</span>
             </button>
             <button type="button" class="nav-item-btn ${view === "orders" ? "active" : ""}" data-sup-view="orders">
               <span>📦 Orders</span>
               <span class="nav-count">${stats.pending_orders}</span>
+            </button>
+            <button type="button" class="nav-item-btn ${view === "transactions" ? "active" : ""}" data-sup-view="transactions">
+              <span>🧾 Transactions</span>
+              <span class="nav-count">${dash.orders.length}</span>
             </button>
             <button type="button" class="nav-item-btn ${view === "payments" ? "active" : ""}" data-sup-view="payments">
               <span>💳 UPI Settings</span>
@@ -285,14 +893,24 @@
               <h2>${viewMeta.title}</h2>
               <p class="muted-text">${viewMeta.sub}</p>
             </div>
-            <div style="display:flex; gap:10px; align-items:center;">
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
               <button type="button" class="btn btn-secondary" data-sup-view="payments">${upiId ? "💳 Edit UPI ID" : "💳 Upload UPI ID"}</button>
               <button type="button" class="btn btn-primary" id="openAddProductBtn">+ Add New Product</button>
             </div>
           </header>
 
           <main class="studio-content">
-            ${view === "overview" ? renderOverviewView(dash) : view === "catalog" ? renderCatalogView(dash) : view === "payments" ? renderPaymentsView(dash) : renderOrdersView(dash)}
+            ${
+              view === "overview"
+                ? renderOverviewView(dash)
+                : view === "catalog"
+                ? renderCatalogView(dash)
+                : view === "transactions"
+                ? renderTransactionsView(dash)
+                : view === "payments"
+                ? renderPaymentsView(dash)
+                : renderOrdersView(dash)
+            }
           </main>
         </div>
       </div>
@@ -359,14 +977,31 @@
   function renderOverviewView(dash) {
     const s = dash.stats;
     const pendingOrders = dash.orders.filter((o) => ["Placed", "Packed", "Shipped"].includes(o.item_status));
+    const stockSummary = computeStockSummary(dash.products, state.lowStockThreshold);
+    const txnSummary = computeTransactionSummary(dash.orders);
     const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
 
     return `
       <div class="kpi-grid">
-        <div class="kpi-card"><span>Total Revenue (0% Fee)</span><strong>${inr(s.total_revenue)}</strong></div>
-        <div class="kpi-card"><span>Active Listings</span><strong>${s.active_listings}</strong></div>
-        <div class="kpi-card"><span>Pending Fulfillment</span><strong>${s.pending_orders}</strong></div>
-        <div class="kpi-card"><span>Shop Rating &amp; Followers</span><strong>${s.shop_rating} ★ · ${s.shop_followers}</strong></div>
+        <div class="kpi-card">
+          <span>Total Revenue (0% Fee)</span>
+          <strong>${inr(s.total_revenue)}</strong>
+          <div class="muted-text" style="font-size:0.78rem; margin-top:4px;">UPI: ${inr(txnSummary.upiRevenue)} · COD: ${inr(txnSummary.codRevenue)}</div>
+        </div>
+        <div class="kpi-card">
+          <span>Inventory Valuation</span>
+          <strong>${inr(stockSummary.inventoryValue)}</strong>
+          <div class="muted-text" style="font-size:0.78rem; margin-top:4px;">${stockSummary.totalUnits} units · ${s.active_listings} active SKUs</div>
+        </div>
+        <div class="kpi-card">
+          <span>Pending Fulfillment</span>
+          <strong>${s.pending_orders}</strong>
+          <div class="muted-text" style="font-size:0.78rem; margin-top:4px;">Paid: ${inr(txnSummary.paidRevenue)} · Pending: ${inr(txnSummary.pendingRevenue)}</div>
+        </div>
+        <div class="kpi-card">
+          <span>Shop Rating &amp; Followers</span>
+          <strong>${s.shop_rating} ★ · ${s.shop_followers}</strong>
+        </div>
       </div>
 
       <div class="overview-grid">
@@ -386,10 +1021,11 @@
                         <div class="mini-row">
                           <div>
                             <strong>${esc(o.order_number)} · ${esc(o.product_title)}</strong>
-                            <div class="muted-text">${esc(o.customer_name)} (${esc(o.shipping_city)}) · ${o.quantity} × ${inr(o.line_total)}</div>
+                            <div class="muted-text">${esc(o.customer_name)} (${esc(o.shipping_city)}) · ${esc(o.size)} / ${esc(o.color)} · ${o.quantity} × ${inr(o.line_total)}</div>
+                            <div class="muted-text" style="font-size:0.78rem;">${esc(fmtDateTime(o.created_at))} · ${esc(o.payment_method)} (${esc(o.payment_status || "Pending")})</div>
                           </div>
-                          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
-                            <span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span>
+                          <div style="display:flex; align-items:center; gap:6px; flex-shrink:0; flex-wrap:wrap;">
+                            <button type="button" class="btn btn-sm btn-secondary" data-view-order-item="${o.id}">Details</button>
                             ${
                               nextStatus
                                 ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
@@ -407,26 +1043,36 @@
         <section class="panel-card">
           <div class="panel-head">
             <h3>Catalog Health</h3>
-            <button type="button" class="btn-link" data-sup-view="catalog">Manage Catalog →</button>
+            <button type="button" class="btn-link" data-sup-view="catalog">Stock Report →</button>
           </div>
+          ${
+            stockSummary.alertCount > 0
+              ? `
+                <div class="stock-alert-banner">
+                  <span><strong>⚠ Stock Alert:</strong> ${stockSummary.outOfStockCount} out of stock, ${stockSummary.lowStockCount} low stock (&le; ${state.lowStockThreshold} units)</span>
+                  <button type="button" class="btn btn-sm btn-outline" data-jump-low-stock="1">Review Alerts →</button>
+                </div>`
+              : ""
+          }
           <div class="mini-list">
             ${
               dash.products.length
                 ? dash.products
                     .slice(0, 5)
-                    .map(
-                      (p) => `
+                    .map((p) => {
+                      const st = stockStatusMeta(p.stock);
+                      return `
                         <div class="mini-row">
                           <div class="prod-cell">
                             <img src="${esc(p.images[0])}" alt="" />
                             <div>
                               <strong style="font-size:0.88rem;">${esc(p.title)}</strong>
-                              <div class="muted-text">${esc(p.code)} · Stock: <strong>${p.stock}</strong> · ${inr(p.price)}</div>
+                              <div class="muted-text">${esc(p.code)} · <span class="status-pill ${st.css}">${esc(st.label)}</span> · ${inr(p.price)}</div>
                             </div>
                           </div>
                           <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
-                        </div>`
-                    )
+                        </div>`;
+                    })
                     .join("")
                 : `<p class="muted-text">No listings yet. Click "+ Add New Product" to publish your first item.</p>`
             }
@@ -437,37 +1083,70 @@
   }
 
   function renderCatalogView(dash) {
-    const q = state.catalogQuery.trim().toLowerCase();
-    const filtered = dash.products.filter((p) => {
-      if (state.catalogFilter === "active" && !p.is_active) return false;
-      if (state.catalogFilter === "paused" && p.is_active) return false;
-      if (q && !`${p.title} ${p.code} ${p.category_slug} ${p.subcategory}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const threshold = state.lowStockThreshold;
+    const allSummary = computeStockSummary(dash.products, threshold);
+    const filtered = getFilteredProducts(dash);
+    const filteredSummary = computeStockSummary(filtered, threshold);
 
     return `
+      <div class="summary-strip">
+        <div class="summary-card">
+          <span>Total Stock Units</span>
+          <strong>${filteredSummary.totalUnits} units</strong>
+          <small>${filteredSummary.totalSkus} SKUs shown (${filteredSummary.activeCount} active)</small>
+        </div>
+        <div class="summary-card">
+          <span>Inventory Value (Selling)</span>
+          <strong>${inr(filteredSummary.inventoryValue)}</strong>
+          <small>MRP Value: ${inr(filteredSummary.inventoryMrpValue)}</small>
+        </div>
+        <div class="summary-card ${allSummary.lowStockCount > 0 ? "warn" : ""}">
+          <span>Low Stock Alerts (&le; ${threshold})</span>
+          <strong>${allSummary.lowStockCount} SKUs</strong>
+          <small>Adjust threshold on the right</small>
+        </div>
+        <div class="summary-card ${allSummary.outOfStockCount > 0 ? "danger" : ""}">
+          <span>Out of Stock (0 Qty)</span>
+          <strong>${allSummary.outOfStockCount} SKUs</strong>
+          <small>Restock to stay visible to buyers</small>
+        </div>
+      </div>
+
       <div class="toolbar-row">
         <div class="filter-pills">
-          <button type="button" class="chip-btn ${state.catalogFilter === "all" ? "active" : ""}" data-cat-filter="all">All (${dash.products.length})</button>
-          <button type="button" class="chip-btn ${state.catalogFilter === "active" ? "active" : ""}" data-cat-filter="active">Active</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "all" ? "active" : ""}" data-cat-filter="all">All (${allSummary.totalSkus})</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "active" ? "active" : ""}" data-cat-filter="active">Active (${allSummary.activeCount})</button>
           <button type="button" class="chip-btn ${state.catalogFilter === "paused" ? "active" : ""}" data-cat-filter="paused">Paused</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "low_stock" ? "active" : ""}" data-cat-filter="low_stock">Low Stock (${allSummary.lowStockCount})</button>
+          <button type="button" class="chip-btn ${state.catalogFilter === "out_of_stock" ? "active" : ""}" data-cat-filter="out_of_stock">Out of Stock (${allSummary.outOfStockCount})</button>
         </div>
-        <div class="search-box">
-          <input type="search" id="supCatalogSearch" class="field-input" value="${esc(state.catalogQuery)}" placeholder="Search SKU, title, or category..." />
+
+        <div class="toolbar-actions">
+          <label class="threshold-control" title="Low-stock alert threshold">
+            Low Alert &le;
+            <input type="number" id="lowStockThresholdInput" class="threshold-input" min="0" max="1000" value="${threshold}" />
+          </label>
+          <div class="search-box">
+            <input type="search" id="supCatalogSearch" class="field-input" value="${esc(state.catalogQuery)}" placeholder="Search SKU, title, or category..." />
+          </div>
+          <button type="button" class="btn btn-sm btn-outline" id="exportStockCsvBtn">⬇ Stock CSV</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="printStockPdfBtn">🖨 Print / PDF</button>
         </div>
       </div>
 
       <div class="data-table-wrap">
         <table class="data-table">
           <thead>
-            <tr><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock</th><th>Status</th><th>Actions</th></tr>
+            <tr><th>Product</th><th>Category</th><th>Price / MRP</th><th>Stock &amp; Alert</th><th>Stock Value</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody>
             ${
               filtered.length
                 ? filtered
-                    .map(
-                      (p) => `
+                    .map((p) => {
+                      const qty = Math.max(0, Number(p.stock || 0));
+                      const st = stockStatusMeta(qty, threshold);
+                      return `
                         <tr>
                           <td>
                             <div class="prod-cell">
@@ -477,7 +1156,11 @@
                           </td>
                           <td>${esc(p.category_slug)}</td>
                           <td><strong>${inr(p.price)}</strong><span class="price-mrp">${inr(p.mrp)}</span></td>
-                          <td>${p.stock}</td>
+                          <td>
+                            <strong>${qty}</strong>
+                            <div><span class="status-pill ${st.css}">${esc(st.label)}</span></div>
+                          </td>
+                          <td><strong>${inr(Number(p.price || 0) * qty)}</strong></td>
                           <td><span class="status-pill ${p.is_active ? "Active" : "Paused"}">${p.is_active ? "Active" : "Paused"}</span></td>
                           <td>
                             <div style="display:flex; gap:6px;">
@@ -485,10 +1168,10 @@
                               <button type="button" class="btn btn-sm btn-danger-outline" data-del-sup-prod="${p.id}">Delete</button>
                             </div>
                           </td>
-                        </tr>`
-                    )
+                        </tr>`;
+                    })
                     .join("")
-                : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No products match this filter.</td></tr>`
+                : `<tr><td colspan="7" style="text-align:center; padding:28px;" class="muted-text">No products match this filter.</td></tr>`
             }
           </tbody>
         </table>
@@ -513,7 +1196,7 @@
       <div class="data-table-wrap">
         <table class="data-table">
           <thead>
-            <tr><th>Order #</th><th>Product</th><th>Customer</th><th>Qty &amp; Amount</th><th>Status</th><th>Fulfillment Action</th></tr>
+            <tr><th>Order # &amp; Date</th><th>Product &amp; Variant</th><th>Customer &amp; Location</th><th>Payment</th><th>Qty &amp; Amount</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody>
             ${
@@ -521,29 +1204,155 @@
                 ? filtered
                     .map((o) => {
                       const nextStatus = nextMap[o.item_status];
+                      const addr = formatFullAddress(o);
+                      const payCls = statusClass(o.payment_status);
                       return `
                         <tr>
-                          <td><strong>${esc(o.order_number)}</strong><div class="muted-text">${esc(o.payment_method)}</div></td>
+                          <td>
+                            <strong>${esc(o.order_number)}</strong>
+                            <div class="muted-text" style="font-size:0.78rem;">${esc(fmtDateTime(o.created_at))}</div>
+                          </td>
                           <td>
                             <div class="prod-cell">
                               <img src="${esc(o.product_image)}" alt="" />
-                              <div><strong>${esc(o.product_title)}</strong><div class="muted-text">Size: ${esc(o.size)}</div></div>
+                              <div>
+                                <strong>${esc(o.product_title)}</strong>
+                                <div class="muted-text">${esc(o.product_code)} · Size: <strong>${esc(o.size)}</strong> · Color: <strong>${esc(o.color)}</strong></div>
+                              </div>
                             </div>
                           </td>
-                          <td>${esc(o.customer_name)}<div class="muted-text">${esc(o.shipping_city)}</div></td>
-                          <td>${o.quantity} × <strong>${inr(o.line_total)}</strong></td>
+                          <td>
+                            <strong>${esc(addr.recipient)}</strong>
+                            ${addr.phone ? `<div class="muted-text" style="font-size:0.8rem;">📞 ${esc(addr.phone)}</div>` : ""}
+                            <div class="muted-text" style="font-size:0.8rem;">${esc(addr.line3 || o.shipping_city)}</div>
+                          </td>
+                          <td>
+                            <div><span class="status-pill MethodBadge">${esc(o.payment_method)}</span></div>
+                            <div style="margin-top:4px;"><span class="status-pill ${payCls}">${esc(o.payment_status || "Pending")}</span></div>
+                          </td>
+                          <td>
+                            <div>${o.quantity} × ${inr(o.unit_effective_price || o.unit_price || o.line_total)}</div>
+                            <strong>${inr(o.line_total)}</strong>
+                          </td>
                           <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
                           <td>
-                            ${
-                              nextStatus
-                                ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
-                                : `<span class="muted-text">—</span>`
-                            }
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                              <button type="button" class="btn btn-sm btn-secondary" data-view-order-item="${o.id}">Details / Slip</button>
+                              ${
+                                nextStatus
+                                  ? `<button type="button" class="btn btn-sm btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
+                                  : ""
+                              }
+                            </div>
                           </td>
                         </tr>`;
                     })
                     .join("")
-                : `<tr><td colspan="6" style="text-align:center; padding:28px;" class="muted-text">No orders in this status.</td></tr>`
+                : `<tr><td colspan="7" style="text-align:center; padding:28px;" class="muted-text">No orders in this status.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderTransactionsView(dash) {
+    const filtered = getFilteredTransactions(dash);
+    const summary = computeTransactionSummary(filtered);
+
+    return `
+      <div class="summary-strip">
+        <div class="summary-card">
+          <span>Filtered Gross Revenue</span>
+          <strong>${inr(summary.grossRevenue)}</strong>
+          <small>${summary.nonCancelledCount} non-cancelled items (0% fee)</small>
+        </div>
+        <div class="summary-card">
+          <span>Paid vs Pending</span>
+          <strong>${inr(summary.paidRevenue)}</strong>
+          <small>Pending Collection: ${inr(summary.pendingRevenue)}</small>
+        </div>
+        <div class="summary-card">
+          <span>UPI vs COD Split</span>
+          <strong>UPI: ${inr(summary.upiRevenue)}</strong>
+          <small>COD: ${inr(summary.codRevenue)}${summary.cardRevenue ? ` · Card: ${inr(summary.cardRevenue)}` : ""}</small>
+        </div>
+        <div class="summary-card ${summary.cancelledCount > 0 ? "danger" : ""}">
+          <span>Cancelled / Voided</span>
+          <strong>${inr(summary.cancelledRevenue)}</strong>
+          <small>${summary.cancelledCount} cancelled items</small>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="date-filter-row">
+          <label class="muted-text" style="font-size:0.82rem;">From <input type="date" id="txnDateFrom" class="compact-input" value="${esc(state.txnDateFrom)}" /></label>
+          <label class="muted-text" style="font-size:0.82rem;">To <input type="date" id="txnDateTo" class="compact-input" value="${esc(state.txnDateTo)}" /></label>
+          <select id="txnMethodFilter" class="compact-input">
+            <option value="all" ${state.txnMethodFilter === "all" ? "selected" : ""}>All Methods</option>
+            <option value="UPI" ${state.txnMethodFilter === "UPI" ? "selected" : ""}>UPI</option>
+            <option value="COD" ${state.txnMethodFilter === "COD" ? "selected" : ""}>COD</option>
+            <option value="CARD" ${state.txnMethodFilter === "CARD" ? "selected" : ""}>CARD</option>
+          </select>
+          <select id="txnPayStatusFilter" class="compact-input">
+            <option value="all" ${state.txnPayStatusFilter === "all" ? "selected" : ""}>All Pay Status</option>
+            <option value="Paid" ${state.txnPayStatusFilter === "Paid" ? "selected" : ""}>Paid</option>
+            <option value="Pending UPI" ${state.txnPayStatusFilter === "Pending UPI" ? "selected" : ""}>Pending UPI</option>
+            <option value="Pending COD" ${state.txnPayStatusFilter === "Pending COD" ? "selected" : ""}>Pending COD</option>
+          </select>
+          ${
+            state.txnDateFrom || state.txnDateTo || state.txnMethodFilter !== "all" || state.txnPayStatusFilter !== "all" || state.txnQuery
+              ? `<button type="button" class="btn btn-sm btn-secondary" id="clearTxnFiltersBtn">Clear</button>`
+              : ""
+          }
+        </div>
+
+        <div class="toolbar-actions">
+          <div class="search-box">
+            <input type="search" id="txnSearch" class="field-input" value="${esc(state.txnQuery)}" placeholder="Search Order #, buyer, SKU..." />
+          </div>
+          <button type="button" class="btn btn-sm btn-outline" id="exportTxnCsvBtn">⬇ Transactions CSV</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="printTxnPdfBtn">🖨 Print / PDF</button>
+        </div>
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Date &amp; Time</th><th>Order #</th><th>Product &amp; Variant</th><th>Customer</th><th>Payment</th><th>Seller Payout</th><th>Order Status</th><th>Action</th></tr>
+          </thead>
+          <tbody>
+            ${
+              filtered.length
+                ? filtered
+                    .map((o) => {
+                      const payCls = statusClass(o.payment_status);
+                      return `
+                        <tr>
+                          <td>${esc(fmtDateTime(o.created_at))}</td>
+                          <td><button type="button" class="btn-link" data-view-order-item="${o.id}"><strong>${esc(o.order_number)}</strong></button></td>
+                          <td>
+                            <strong>${esc(o.product_title)}</strong>
+                            <div class="muted-text">${esc(o.product_code)} · ${esc(o.size)} · ${esc(o.color)} × ${o.quantity}</div>
+                          </td>
+                          <td>
+                            <div>${esc(o.customer_name)}</div>
+                            <div class="muted-text">${esc(o.shipping_city)}</div>
+                          </td>
+                          <td>
+                            <span class="status-pill MethodBadge">${esc(o.payment_method)}</span>
+                            <div style="margin-top:4px;"><span class="status-pill ${payCls}">${esc(o.payment_status || "Pending")}</span></div>
+                          </td>
+                          <td>
+                            <strong>${inr(o.line_total)}</strong>
+                            <div class="muted-text" style="font-size:0.78rem;">Order Payable: ${inr(o.order_total_payable || o.line_total, true)}</div>
+                          </td>
+                          <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
+                          <td><button type="button" class="btn btn-sm btn-secondary" data-view-order-item="${o.id}">Details</button></td>
+                        </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="8" style="text-align:center; padding:28px;" class="muted-text">No transactions match these filters.</td></tr>`
             }
           </tbody>
         </table>
@@ -798,8 +1607,41 @@
         return;
       }
 
-      const target = e.target.closest("[data-auth-tab], [data-sup-view], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item]");
+      if (e.target.id === "exportStockCsvBtn" && state.dashboard) {
+        exportStockCsv(state.dashboard);
+        return;
+      }
+      if (e.target.id === "printStockPdfBtn" && state.dashboard) {
+        printStockPdf(state.dashboard);
+        return;
+      }
+      if (e.target.id === "exportTxnCsvBtn" && state.dashboard) {
+        exportTransactionsCsv(state.dashboard);
+        return;
+      }
+      if (e.target.id === "printTxnPdfBtn" && state.dashboard) {
+        printTransactionsPdf(state.dashboard);
+        return;
+      }
+      if (e.target.id === "clearTxnFiltersBtn") {
+        state.txnDateFrom = "";
+        state.txnDateTo = "";
+        state.txnMethodFilter = "all";
+        state.txnPayStatusFilter = "all";
+        state.txnQuery = "";
+        renderWorkspace();
+        return;
+      }
+
+      const target = e.target.closest(
+        "[data-auth-tab], [data-sup-view], [data-jump-low-stock], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item], [data-view-order-item], [data-print-order-item], [data-close-modal]"
+      );
       if (!target) return;
+
+      if (target.dataset.closeModal) {
+        closeModal();
+        return;
+      }
 
       if (target.dataset.authTab) {
         state.authTab = target.dataset.authTab;
@@ -811,6 +1653,12 @@
         renderWorkspace();
         return;
       }
+      if (target.dataset.jumpLowStock) {
+        state.view = "catalog";
+        state.catalogFilter = "low_stock";
+        renderWorkspace();
+        return;
+      }
       if (target.dataset.catFilter) {
         state.catalogFilter = target.dataset.catFilter;
         renderWorkspace();
@@ -819,6 +1667,16 @@
       if (target.dataset.ordFilter) {
         state.orderFilter = target.dataset.ordFilter;
         renderWorkspace();
+        return;
+      }
+      if (target.dataset.viewOrderItem) {
+        const orderItem = state.dashboard?.orders?.find((o) => o.id === Number(target.dataset.viewOrderItem));
+        if (orderItem) openOrderDetailModal(orderItem);
+        return;
+      }
+      if (target.dataset.printOrderItem) {
+        const orderItem = state.dashboard?.orders?.find((o) => o.id === Number(target.dataset.printOrderItem));
+        if (orderItem) printOrderShippingSlip(orderItem);
         return;
       }
       if (target.dataset.editSupProd) {
@@ -838,12 +1696,19 @@
       }
       if (target.dataset.advanceOrderItem) {
         try {
-          await api(`/api/supplier/orders/${target.dataset.advanceOrderItem}/status`, {
+          const itemId = Number(target.dataset.advanceOrderItem);
+          const nextStatus = target.dataset.nextStatus;
+          await api(`/api/supplier/orders/${itemId}/status`, {
             method: "PATCH",
-            body: { status: target.dataset.nextStatus },
+            body: { status: nextStatus },
           });
-          toast(`Order marked as ${target.dataset.nextStatus}!`);
+          const modalWasOpen = !$("modalBackdrop").classList.contains("hidden");
+          toast(`Order marked as ${nextStatus}!`);
           await bootstrap();
+          if (modalWasOpen) {
+            const refreshed = state.dashboard?.orders?.find((o) => o.id === itemId);
+            if (refreshed) openOrderDetailModal(refreshed);
+          }
         } catch (err) {
           toast(err.message, "error");
         }
@@ -860,8 +1725,20 @@
           nextInput.focus();
           nextInput.setSelectionRange(selStart, selStart);
         }
+      } else if (e.target.id === "txnSearch") {
+        state.txnQuery = e.target.value;
+        const selStart = e.target.selectionStart;
+        renderWorkspace();
+        const nextInput = $("txnSearch");
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(selStart, selStart);
+        }
       } else if (e.target.id === "npImageUrl") {
         const prev = $("npImagePreview");
+        if (prev) prev.src = e.target.value.trim() || "/api/placeholder/product-default.svg";
+      } else if (e.target.id === "epImageUrl") {
+        const prev = $("epImagePreview");
         if (prev) prev.src = e.target.value.trim() || "/api/placeholder/product-default.svg";
       }
     });
@@ -877,6 +1754,22 @@
         startImageUpload(e.target.files[0], "np");
       } else if (e.target.id === "epImageFile" && e.target.files[0]) {
         startImageUpload(e.target.files[0], "ep");
+      } else if (e.target.id === "lowStockThresholdInput") {
+        const val = Math.max(0, Math.min(1000, Math.round(Number(e.target.value || 0))));
+        state.lowStockThreshold = Number.isNaN(val) ? 10 : val;
+        renderWorkspace();
+      } else if (e.target.id === "txnDateFrom") {
+        state.txnDateFrom = e.target.value;
+        renderWorkspace();
+      } else if (e.target.id === "txnDateTo") {
+        state.txnDateTo = e.target.value;
+        renderWorkspace();
+      } else if (e.target.id === "txnMethodFilter") {
+        state.txnMethodFilter = e.target.value;
+        renderWorkspace();
+      } else if (e.target.id === "txnPayStatusFilter") {
+        state.txnPayStatusFilter = e.target.value;
+        renderWorkspace();
       }
     });
 
