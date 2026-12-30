@@ -365,17 +365,19 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         status, metro_cart = guest.request("GET", "/api/cart?payment_method=UPI&pincode=400001")
         self.assertEqual(status, 200)
         self.assertEqual(metro_cart["delivery_fee"], 40)
+        self.assertAlmostEqual(metro_cart["packaging_fee"], 21.75)
         self.assertEqual(metro_cart["product_discount"], 0)
         self.assertEqual(metro_cart["coupon_discount"], 0)
         self.assertEqual(metro_cart["upi_discount"], 0)
-        self.assertEqual(metro_cart["total_payable"], prod["price"] * 2 + 40)
+        self.assertAlmostEqual(metro_cart["total_payable"], round(prod["price"] * 2 + 40 + 21.75, 2))
 
         status, remote_cart = guest.request("GET", "/api/cart?payment_method=COD&pincode=799001")
         self.assertEqual(status, 200)
         self.assertEqual(remote_cart["delivery_fee"], 90)
-        self.assertEqual(remote_cart["total_payable"], prod["price"] * 2 + 90)
+        self.assertAlmostEqual(remote_cart["packaging_fee"], 21.75)
+        self.assertAlmostEqual(remote_cart["total_payable"], round(prod["price"] * 2 + 90 + 21.75, 2))
 
-        # Place order with inline Metro address (Mumbai 400001 -> ₹40 delivery) & UPI
+        # Place order with inline Metro address (Mumbai 400001 -> ₹40 delivery + ₹21.75 packaging) & UPI
         status, placed = guest.request(
             "POST",
             "/api/orders",
@@ -401,7 +403,8 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(order["coupon_discount"], 0)
         self.assertEqual(order["upi_discount"], 0)
         self.assertEqual(order["delivery_fee"], 40)
-        self.assertEqual(order["total_payable"], prod["price"] * 2 + 40)
+        self.assertAlmostEqual(order["packaging_fee"], 21.75)
+        self.assertAlmostEqual(order["total_payable"], round(prod["price"] * 2 + 40 + 21.75, 2))
 
         # Verify stock decreased by 2
         _, after_order = guest.request("GET", f"/api/products/{pid}")
@@ -772,14 +775,15 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertEqual(dash["seller"]["upi_id"], "zoyaboutique@oksbi")
         self.assertTrue(dash["upi_preview_qr"]["qr_data_uri"].startswith("data:image/svg+xml;base64,"))
 
-        # Buyer refreshes UPI cart with delivery PIN & sees QR locked to seller UPI ID + payable (₹200 + ₹40 PIN delivery = ₹240)
+        # Buyer refreshes UPI cart with delivery PIN & sees QR locked to seller UPI ID + payable (₹200 + ₹40 PIN delivery + ₹21.75 packaging = ₹261.75)
         st, upi_cart = buyer.request("GET", "/api/cart?payment_method=UPI&pincode=700029")
         self.assertEqual(st, 200)
         self.assertTrue(upi_cart["upi_payment"]["available"])
         self.assertEqual(upi_cart["delivery_fee"], 40)
-        self.assertEqual(upi_cart["total_payable"], 240)
+        self.assertAlmostEqual(upi_cart["packaging_fee"], 21.75)
+        self.assertAlmostEqual(upi_cart["total_payable"], 261.75)
         self.assertEqual(upi_cart["upi_payment"]["upi_id"], "zoyaboutique@oksbi")
-        self.assertEqual(upi_cart["upi_payment"]["amount"], upi_cart["total_payable"])
+        self.assertAlmostEqual(upi_cart["upi_payment"]["amount"], upi_cart["total_payable"])
         expected_am = f"am={upi_cart['total_payable']:.2f}"
         self.assertIn("pa=zoyaboutique@oksbi", upi_cart["upi_payment"]["upi_uri"])
         self.assertIn(expected_am, upi_cart["upi_payment"]["upi_uri"])
@@ -1280,7 +1284,8 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                 self.assertEqual(len(sb.tables["orders"]), 1)
                 self.assertEqual(len(sb.tables["order_items"]), 1)
                 self.assertEqual(ord_res["order"]["delivery_fee"], 40)
-                self.assertEqual(ord_res["order"]["total_payable"], 599 * 2 + 40)
+                self.assertAlmostEqual(ord_res["order"]["packaging_fee"], 21.75)
+                self.assertAlmostEqual(ord_res["order"]["total_payable"], round(599 * 2 + 40 + 21.75, 2))
                 self.assertEqual(mongo_db["products"].find_one({"id": pid})["stock"], 3)
                 self.assertNotIn(f"tanvir:cart:user:{buyer_uid}", upstash.kv)
                 self.assertIn("pa=meerasilks@okicici", ord_res["order"]["upi_payment"]["upi_uri"])

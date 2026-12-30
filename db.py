@@ -145,9 +145,10 @@ CREATE TABLE IF NOT EXISTS orders (
     coupon_discount INTEGER NOT NULL,
     upi_discount INTEGER NOT NULL,
     delivery_fee INTEGER NOT NULL DEFAULT 0,
+    packaging_fee REAL NOT NULL DEFAULT 0,
     is_resell INTEGER NOT NULL DEFAULT 0,
     resell_margin_total INTEGER NOT NULL DEFAULT 0,
-    total_payable INTEGER NOT NULL,
+    total_payable REAL NOT NULL,
     status TEXT NOT NULL DEFAULT 'Placed',
     tracking_steps_json TEXT NOT NULL,
     estimated_delivery TEXT NOT NULL,
@@ -227,3 +228,6 @@ def init_db(db_path: str | Path | None = None) -> None:
         user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "upi_id" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN upi_id TEXT DEFAULT ''")
+        order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "packaging_fee" not in order_cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN packaging_fee REAL NOT NULL DEFAULT 0")

@@ -149,9 +149,10 @@ def _normalize_order_row(row: Any, items: list[dict[str, Any]] | None = None) ->
     d["coupon_discount"] = int(d.get("coupon_discount") or 0)
     d["upi_discount"] = int(d.get("upi_discount") or 0)
     d["delivery_fee"] = int(d.get("delivery_fee") or 0)
+    d["packaging_fee"] = round(float(d.get("packaging_fee") or 0), 2)
     d["is_resell"] = 1 if int(bool(d.get("is_resell", 0))) else 0
     d["resell_margin_total"] = int(d.get("resell_margin_total") or 0)
-    d["total_payable"] = int(d.get("total_payable") or 0)
+    d["total_payable"] = round(float(d.get("total_payable") or 0), 2)
     if items is not None:
         d["items"] = items
     return d
@@ -273,13 +274,15 @@ class SupabaseUserOrderStore:
                 raise BackendError(409, conflict_msg or "An account with this email or phone already exists.")
             if (
                 "pgrst205" in lower
+                or "pgrst204" in lower
                 or "42p01" in lower
+                or "invalid input syntax for type integer" in lower
                 or "could not find the table" in lower
                 or "does not exist" in lower
             ):
                 raise BackendError(
                     503,
-                    "Supabase tables are not initialized. Run supabase_schema.sql in Supabase SQL Editor.",
+                    "Supabase schema is missing required tables or columns. Run the latest supabase_schema.sql in Supabase SQL Editor.",
                 )
             msg = text
             try:
@@ -689,9 +692,10 @@ class SupabaseUserOrderStore:
             "coupon_discount": int(order_data.get("coupon_discount") or 0),
             "upi_discount": int(order_data.get("upi_discount") or 0),
             "delivery_fee": int(order_data.get("delivery_fee") or 0),
+            "packaging_fee": round(float(order_data.get("packaging_fee") or 0), 2),
             "is_resell": 1 if order_data.get("is_resell") else 0,
             "resell_margin_total": int(order_data.get("resell_margin_total") or 0),
-            "total_payable": int(order_data["total_payable"]),
+            "total_payable": round(float(order_data["total_payable"]), 2),
             "status": str(order_data.get("status") or "Placed"),
             "tracking_steps_json": order_data["tracking_steps_json"],
             "estimated_delivery": order_data["estimated_delivery"],
@@ -1174,9 +1178,9 @@ class SqliteUserOrderStore:
             INSERT INTO orders (
                 order_number, owner_key, user_id, customer_name, customer_phone, shipping_address_json,
                 payment_method, payment_status, coupon_code, subtotal, product_discount,
-                return_type_discount, coupon_discount, upi_discount, delivery_fee,
+                return_type_discount, coupon_discount, upi_discount, delivery_fee, packaging_fee,
                 is_resell, resell_margin_total, total_payable, status, tracking_steps_json, estimated_delivery, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_data["order_number"],
@@ -1194,9 +1198,10 @@ class SqliteUserOrderStore:
                 int(order_data.get("coupon_discount") or 0),
                 int(order_data.get("upi_discount") or 0),
                 int(order_data.get("delivery_fee") or 0),
+                round(float(order_data.get("packaging_fee") or 0), 2),
                 1 if order_data.get("is_resell") else 0,
                 int(order_data.get("resell_margin_total") or 0),
-                int(order_data["total_payable"]),
+                round(float(order_data["total_payable"]), 2),
                 str(order_data.get("status") or "Placed"),
                 order_data["tracking_steps_json"],
                 order_data["estimated_delivery"],

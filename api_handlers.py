@@ -348,6 +348,7 @@ COUPONS = {
 }
 
 ORDER_STATUS_FLOW = ["Placed", "Packed", "Shipped", "Delivered"]
+PACKAGING_FEE = 21.75
 PINCODE_RE = re.compile(r"^[1-9][0-9]{5}$")
 PHONE_RE = re.compile(r"^[6-9][0-9]{9}$")
 UPI_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@[a-zA-Z0-9]{2,32}$")
@@ -375,24 +376,25 @@ def _validate_upi_id(raw: Any, *, required: bool = False) -> str:
 
 def _build_upi_payment_entries(
     seller_buckets: list[dict[str, Any]],
-    total_payable: int,
+    total_payable: int | float,
     *,
     note: str = "",
     txn_ref: str = "",
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Build UPI intent URIs and embedded QR SVGs grouped per seller summing to total_payable."""
     gross_sum = sum(max(0, int(b["gross_amount"])) for b in seller_buckets)
-    if gross_sum <= 0 or total_payable <= 0 or not seller_buckets:
+    payable_amt = round(float(total_payable or 0), 2)
+    if gross_sum <= 0 or payable_amt <= 0 or not seller_buckets:
         return None, []
 
-    remaining = total_payable
+    remaining = payable_amt
     payments: list[dict[str, Any]] = []
     for idx, b in enumerate(seller_buckets):
         if idx == len(seller_buckets) - 1:
-            share = max(1, remaining)
+            share = round(max(1.0, remaining), 2)
         else:
-            share = max(1, round(total_payable * int(b["gross_amount"]) / gross_sum))
-            remaining -= share
+            share = round(max(1.0, payable_amt * int(b["gross_amount"]) / gross_sum), 2)
+            remaining = round(remaining - share, 2)
         upi_id = str(b.get("upi_id") or "").strip()
         shop_name = str(b.get("shop_name") or "TANVIR DRESSES").strip()
         if upi_id:
@@ -615,7 +617,8 @@ def _build_cart_summary(
         if not PINCODE_RE.match(resolved_pin):
             resolved_pin = ""
 
-    total_payable = max(0, after_return_total + delivery_fee) if after_return_total > 0 else 0
+    packaging_fee = PACKAGING_FEE if after_return_total > 0 else 0.0
+    total_payable = round(after_return_total + delivery_fee + packaging_fee, 2) if after_return_total > 0 else 0
     upi_payment, upi_payments = _build_upi_payment_entries(
         list(seller_buckets.values()),
         total_payable,
@@ -634,6 +637,7 @@ def _build_cart_summary(
         "coupon_message": "",
         "upi_discount": 0,
         "delivery_fee": delivery_fee,
+        "packaging_fee": packaging_fee,
         "delivery_pincode": resolved_pin,
         "delivery_zone": delivery_zone,
         "resell_margin_total": 0,
@@ -758,10 +762,13 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         )
         bucket["gross_amount"] += int(it["line_total"])
 
+    total_payable_val = round(float(row["total_payable"] or 0), 2)
+    pkg_fee_val = round(float((row["packaging_fee"] if "packaging_fee" in row.keys() else 0) or 0), 2)
+
     upi_payment, upi_payments = (
         _build_upi_payment_entries(
             list(seller_buckets.values()),
-            int(row["total_payable"]),
+            total_payable_val,
             note=f"Order {row['order_number']} - TANVIR DRESSES",
             txn_ref=row["order_number"],
         )
@@ -783,9 +790,10 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "coupon_discount": int(row["coupon_discount"]),
         "upi_discount": int(row["upi_discount"]),
         "delivery_fee": int(row["delivery_fee"]),
+        "packaging_fee": pkg_fee_val,
         "is_resell": bool(row["is_resell"]),
         "resell_margin_total": int(row["resell_margin_total"]),
-        "total_payable": int(row["total_payable"]),
+        "total_payable": total_payable_val,
         "status": row["status"],
         "tracking_steps": _json_loads(row["tracking_steps_json"], []),
         "estimated_delivery": row["estimated_delivery"],
@@ -1506,6 +1514,7 @@ def _dispatch_api_request(
                     "coupon_discount": cart_summary["coupon_discount"],
                     "upi_discount": cart_summary["upi_discount"],
                     "delivery_fee": cart_summary["delivery_fee"],
+                    "packaging_fee": cart_summary["packaging_fee"],
                     "is_resell": 1 if resell_mode else 0,
                     "resell_margin_total": total_margin,
                     "total_payable": cart_summary["total_payable"],

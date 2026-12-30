@@ -51,7 +51,15 @@
   }
 
   function inr(num) {
-    return "₹" + Number(num || 0).toLocaleString("en-IN");
+    const n = Math.round(Number(num || 0) * 100) / 100;
+    const hasFraction = Math.abs(n - Math.trunc(n)) > 1e-6;
+    return (
+      "₹" +
+      n.toLocaleString("en-IN", {
+        minimumFractionDigits: hasFraction ? 2 : 0,
+        maximumFractionDigits: 2,
+      })
+    );
   }
 
   function toast(message, type = "success") {
@@ -730,6 +738,7 @@
     foot.innerHTML = `
       <div class="price-breakdown">
         <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(itemsTotal)}</span></div>
+        <div class="price-breakdown-row"><span>Packaging Price</span><span>${inr(c.packaging_fee ?? 21.75)}</span></div>
         <div class="price-breakdown-row"><span>Delivery Fee${c.delivery_pincode ? ` (PIN ${esc(c.delivery_pincode)})` : ""}</span><span>${formatDeliveryFeeValue(c)}</span></div>
         <div class="price-breakdown-row" style="font-size:1.05rem; font-weight:800; padding-top:6px; border-top:1px solid var(--border);">
           <span>Order Total</span><span>${inr(c.total_payable)}</span>
@@ -932,6 +941,7 @@
     return `
       <div class="price-breakdown" style="margin-bottom:0;">
         <div class="price-breakdown-row"><span>Items (${c.item_count})</span><span>${inr(c.selling_total - c.return_type_discount)}</span></div>
+        <div class="price-breakdown-row"><span>Packaging Price</span><span>${inr(c.packaging_fee ?? 21.75)}</span></div>
         <div class="price-breakdown-row"><span>Delivery Fee${c.delivery_pincode ? ` (PIN ${esc(c.delivery_pincode)})` : ""}</span><span>${formatDeliveryFeeValue(c)}</span></div>
         <div class="price-breakdown-row" style="font-weight:800; font-size:1.1rem; border-top:1px solid var(--border); padding-top:6px;">
           <span>Total Payable</span><span id="checkoutPayableAmount">${inr(c.total_payable)}</span>
@@ -1126,6 +1136,7 @@
         <div class="invoice-totals">
           <div class="price-breakdown" style="margin-bottom:0;">
             <div class="price-breakdown-row"><span>Items Subtotal</span><span>${inr(order.subtotal)}</span></div>
+            <div class="price-breakdown-row"><span>Packaging Price</span><span>${inr(order.packaging_fee || 0)}</span></div>
             <div class="price-breakdown-row"><span>Delivery Fee${addr.pincode ? ` (PIN ${esc(addr.pincode)})` : ""}</span><span>${inr(order.delivery_fee || 0)}</span></div>
             <div class="price-breakdown-row invoice-grand-row">
               <span>Grand Total (${esc(order.payment_status)})</span>
@@ -2000,6 +2011,7 @@
           <div class="detail-card" style="text-align:left; background:#fafafc; margin-bottom:18px;">
             <div class="price-breakdown" style="margin-bottom:0;">
               <div class="price-breakdown-row"><span>Payment Method</span><strong>${esc(order.payment_method)} (${esc(order.payment_status)})</strong></div>
+              <div class="price-breakdown-row"><span>Packaging Price</span><strong>${inr(order.packaging_fee || 0)}</strong></div>
               <div class="price-breakdown-row"><span>Delivery Fee</span><strong>${inr(order.delivery_fee || 0)}</strong></div>
               <div class="price-breakdown-row"><span>Total Amount</span><strong>${inr(order.total_payable)}</strong></div>
               <div class="price-breakdown-row"><span>Estimated Delivery</span><strong>${esc(order.estimated_delivery)}</strong></div>

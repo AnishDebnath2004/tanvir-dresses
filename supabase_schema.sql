@@ -87,9 +87,10 @@ CREATE TABLE IF NOT EXISTS public.orders (
     coupon_discount INTEGER NOT NULL,
     upi_discount INTEGER NOT NULL,
     delivery_fee INTEGER NOT NULL DEFAULT 0,
+    packaging_fee DOUBLE PRECISION NOT NULL DEFAULT 0,
     is_resell INTEGER NOT NULL DEFAULT 0,
     resell_margin_total INTEGER NOT NULL DEFAULT 0,
-    total_payable INTEGER NOT NULL,
+    total_payable DOUBLE PRECISION NOT NULL,
     status TEXT NOT NULL DEFAULT 'Placed',
     tracking_steps_json TEXT NOT NULL,
     estimated_delivery TEXT NOT NULL,
@@ -126,6 +127,10 @@ CREATE INDEX IF NOT EXISTS idx_orders_owner ON public.orders(owner_key);
 CREATE INDEX IF NOT EXISTS idx_orders_number ON public.orders(order_number);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON public.order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_seller ON public.order_items(seller_id);
+
+-- Migrate existing orders table safely for packaging_fee & decimal total_payable
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS packaging_fee DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE public.orders ALTER COLUMN total_payable TYPE DOUBLE PRECISION;
 
 -- Grant table & identity sequence access to backend service_role
 GRANT USAGE ON SCHEMA public TO service_role;
