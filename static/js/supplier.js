@@ -10,6 +10,7 @@
     catalogFilter: "all",
     catalogQuery: "",
     orderFilter: "all",
+    pendingUpload: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -570,7 +571,119 @@
       .join("");
   }
 
+  function renderImageUploadField(prefix, currentUrl = "/api/placeholder/product-default.svg") {
+    const safeUrl = currentUrl || "/api/placeholder/product-default.svg";
+    return `
+      <div>
+        <label class="field-label">Product Photo</label>
+        <div class="upload-preview-row">
+          <img src="${esc(safeUrl)}" id="${prefix}ImagePreview" class="upload-preview-img" alt="Preview" />
+          <div style="flex:1; display:grid; gap:6px;">
+            <input type="file" id="${prefix}ImageFile" accept=".png,.jpg,.jpeg,.webp,.svg,image/*" />
+            <input type="text" class="field-input" id="${prefix}ImageUrl" value="${esc(safeUrl)}" placeholder="Uploaded image URL" />
+            <div id="${prefix}UploadStatus" class="muted-text" style="font-size:0.78rem;">Select a photo (auto-compressed for fast upload).</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Could not read selected image file."));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function compressAndReadDataUrl(file) {
+    const rawUrl = await readFileAsDataUrl(file);
+    const lowerName = (file.name || "").toLowerCase();
+    if (lowerName.endsWith(".svg") || file.size <= 1.2 * 1024 * 1024) {
+      return { filename: file.name, dataUrl: rawUrl };
+    }
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("decode failed"));
+        el.src = rawUrl;
+      });
+      const maxDim = 1200;
+      const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+      const w = Math.max(1, Math.round((img.width || 800) * scale));
+      const h = Math.max(1, Math.round((img.height || 800) * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { filename: file.name, dataUrl: rawUrl };
+      ctx.drawImage(img, 0, 0, w, h);
+      const outUrl = canvas.toDataURL("image/jpeg", 0.85);
+      const baseName = (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg";
+      return { filename: baseName, dataUrl: outUrl };
+    } catch {
+      return { filename: file.name, dataUrl: rawUrl };
+    }
+  }
+
+  function startImageUpload(file, prefix) {
+    const form = $(prefix === "np" ? "addProductForm" : "editProductForm");
+    const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
+    const origBtnText = submitBtn ? submitBtn.textContent : "";
+    const statusEl = $(`${prefix}UploadStatus`);
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Uploading photo...";
+    }
+    if (statusEl) {
+      statusEl.style.color = "var(--muted)";
+      statusEl.textContent = "Compressing & uploading photo...";
+    }
+
+    const job = (async () => {
+      try {
+        const { filename, dataUrl } = await compressAndReadDataUrl(file);
+        const res = await api("/api/supplier/upload", {
+          method: "POST",
+          body: { filename, data_url: dataUrl },
+        });
+        const urlInput = $(`${prefix}ImageUrl`);
+        const prev = $(`${prefix}ImagePreview`);
+        if (urlInput) urlInput.value = res.url;
+        if (prev) prev.src = res.url;
+        if (statusEl) {
+          statusEl.style.color = "var(--green)";
+          statusEl.textContent = "✔ Photo uploaded! Ready to save.";
+        }
+        toast("Photo uploaded! Click Publish/Save to keep it.");
+        return res.url;
+      } catch (err) {
+        if (statusEl) {
+          statusEl.style.color = "var(--red)";
+          statusEl.textContent = `Upload failed: ${err.message}`;
+        }
+        toast(err.message, "error");
+        throw err;
+      } finally {
+        if (state.pendingUpload === job) {
+          state.pendingUpload = null;
+        }
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origBtnText;
+        }
+      }
+    })();
+
+    state.pendingUpload = job;
+    return job;
+  }
+
   function openAddProductModal() {
+    state.pendingUpload = null;
     const defaultCat = state.categories[0]?.slug || "women-ethnic";
     openModal(
       "Add New Catalog Product",
@@ -607,19 +720,10 @@
           <label class="field-label">Fabric / Material</label>
           <input class="field-input" id="npFabric" value="Pure Cotton Blend" />
         </div>
-        <div>
-          <label class="field-label">Product Image (Upload Photo or Use Preset Path)</label>
-          <div class="upload-preview-row">
-            <img src="/api/placeholder/product-default.svg" id="npImagePreview" class="upload-preview-img" alt="Preview" />
-            <div style="flex:1; display:grid; gap:6px;">
-              <input type="file" id="npImageFile" accept=".png,.jpg,.jpeg,.webp,.svg" />
-              <input type="text" class="field-input" id="npImageUrl" value="/api/placeholder/product-default.svg" />
-            </div>
-          </div>
-        </div>
+        ${renderImageUploadField("np")}
         <div>
           <label class="field-label">Description</label>
-          <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with free delivery and easy returns.</textarea>
+          <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with easy returns.</textarea>
         </div>
         <button type="submit" class="btn btn-primary btn-lg">Publish Product</button>
       </form>
@@ -628,6 +732,8 @@
   }
 
   function openEditProductModal(prod) {
+    state.pendingUpload = null;
+    const currentImg = (prod.images && prod.images[0]) || "/api/placeholder/product-default.svg";
     openModal(
       `Edit ${prod.code}`,
       `
@@ -661,6 +767,7 @@
             </select>
           </div>
         </div>
+        ${renderImageUploadField("ep", currentImg)}
         <button type="submit" class="btn btn-primary">Save Changes</button>
       </form>
       `
@@ -767,23 +874,9 @@
         const subEl = $("epSubcategory");
         if (subEl) subEl.innerHTML = renderSubcategoryOptions(e.target.value);
       } else if (e.target.id === "npImageFile" && e.target.files[0]) {
-        const file = e.target.files[0];
-        const reader = new FileReader();
-        reader.onload = async () => {
-          try {
-            const res = await api("/api/supplier/upload", {
-              method: "POST",
-              body: { filename: file.name, data_url: reader.result },
-            });
-            $("npImageUrl").value = res.url;
-            const prev = $("npImagePreview");
-            if (prev) prev.src = res.url;
-            toast("Image uploaded!");
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        };
-        reader.readAsDataURL(file);
+        startImageUpload(e.target.files[0], "np");
+      } else if (e.target.id === "epImageFile" && e.target.files[0]) {
+        startImageUpload(e.target.files[0], "ep");
       }
     });
 
@@ -871,6 +964,7 @@
       if (e.target.id === "addProductForm") {
         e.preventDefault();
         try {
+          if (state.pendingUpload) await state.pendingUpload;
           await api("/api/supplier/products", {
             method: "POST",
             body: {
@@ -901,6 +995,7 @@
         e.preventDefault();
         const pid = e.target.dataset.prodId;
         try {
+          if (state.pendingUpload) await state.pendingUpload;
           await api(`/api/supplier/products/${pid}`, {
             method: "PATCH",
             body: {
@@ -911,6 +1006,7 @@
               mrp: Number($("epMrp").value),
               stock: Number($("epStock").value),
               is_active: $("epActive").value === "1",
+              images: [$("epImageUrl").value.trim() || "/api/placeholder/product-default.svg"],
             },
           });
           closeModal();

@@ -2533,10 +2533,10 @@ class MarketplaceStore:
         return out
 
     def query_products(self, filters: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-        """Query products via Elasticsearch (if configured) or direct catalog, then hydrate sellers."""
+        """Query products via Elasticsearch for text searches (`q`) or direct catalog."""
         rows: list[dict[str, Any]] | None = None
         total = 0
-        if self.search is not None:
+        if self.search is not None and str(filters.get("q") or "").strip():
             es_res = self.search.search(filters)
             if es_res is not None:
                 es_ids, es_total = es_res

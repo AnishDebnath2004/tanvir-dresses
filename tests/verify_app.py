@@ -500,12 +500,26 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         status, edited = supplier.request(
             "PATCH",
             f"/api/supplier/products/{new_pid}",
-            {"category_slug": "women-western", "subcategory": "Dresses", "price": 329, "stock": 12},
+            {
+                "category_slug": "women-western",
+                "subcategory": "Dresses",
+                "price": 329,
+                "stock": 12,
+                "images": [up["url"]],
+            },
         )
         self.assertEqual(status, 200)
         self.assertEqual(edited["product"]["category_slug"], "women-western")
         self.assertEqual(edited["product"]["subcategory"], "Dresses")
         self.assertEqual(edited["product"]["price"], 329)
+        self.assertEqual(edited["product"]["images"], [up["url"]])
+
+        # Storefront catalog immediately lists product and serves its uploaded image
+        st_list, pub_list = HttpClient(self.base_url).request("GET", "/api/products")
+        self.assertEqual(st_list, 200)
+        matched = [p for p in pub_list["products"] if p["id"] == new_pid]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["images"], [up["url"]])
 
         # Buyer places COD order on the supplier's new product
         buyer, _ = self._register_user("codbuyer@example.com", name="Pooja Nair", phone="9844556677")

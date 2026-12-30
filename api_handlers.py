@@ -428,6 +428,16 @@ def _build_upi_payment_entries(
     return payments[0], payments
 
 
+def _normalize_product_images(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        imgs = [s.strip() for s in raw.split(",") if s.strip()]
+    elif isinstance(raw, list):
+        imgs = [str(s).strip() for s in raw if str(s).strip()]
+    else:
+        imgs = []
+    return imgs or ["/api/placeholder/product-default.svg"]
+
+
 def _json_loads(raw: str | None, default: Any) -> Any:
     if not raw:
         return default
@@ -1758,11 +1768,7 @@ def _dispatch_api_request(
                 if not isinstance(colors, list) or not colors:
                     colors = ["Standard"]
 
-                images = payload.get("images")
-                if isinstance(images, str):
-                    images = [images.strip()] if images.strip() else []
-                if not isinstance(images, list) or not images:
-                    images = ["/api/placeholder/product-default.svg"]
+                images = _normalize_product_images(payload.get("images"))
 
                 code = f"TD-{2000 + secrets.randbelow(7999)}"
                 while store.catalog.product_code_exists(code):
@@ -1819,18 +1825,22 @@ def _dispatch_api_request(
                 stock = _require_int(payload.get("stock", existing["stock"]), "Stock", minimum=0, maximum=10000)
                 is_active = 1 if payload.get("is_active", bool(existing["is_active"])) else 0
 
+                patch_fields: dict[str, Any] = {
+                    "title": title,
+                    "category_slug": category_slug,
+                    "subcategory": subcategory,
+                    "price": price,
+                    "mrp": mrp,
+                    "stock": stock,
+                    "is_active": is_active,
+                }
+                if "images" in payload:
+                    patch_fields["images_json"] = json.dumps(_normalize_product_images(payload.get("images")))
+
                 updated_raw = store.catalog.update_product(
                     pid,
                     user["id"],
-                    {
-                        "title": title,
-                        "category_slug": category_slug,
-                        "subcategory": subcategory,
-                        "price": price,
-                        "mrp": mrp,
-                        "stock": stock,
-                        "is_active": is_active,
-                    },
+                    patch_fields,
                 )
                 hydrated = store.hydrate_product(updated_raw or existing, {user["id"]: user})
                 if store.search is not None:
