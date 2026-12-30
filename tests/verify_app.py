@@ -162,7 +162,8 @@ class TanvirDressesEndToEndTests(unittest.TestCase):
         self.assertIn("TANVIR DRESSES", html_text)
         self.assertNotIn("meesho", html_text.lower())
         self.assertNotIn("demo", html_text.lower())
-        self.assertIn('href="/supplier"', html_text)
+        self.assertNotIn('href="/supplier"', html_text)
+        self.assertNotIn("Supplier Studio", html_text)
 
         _, sup_bytes = client.request("GET", "/supplier")
         sup_text = sup_bytes.decode("utf-8")

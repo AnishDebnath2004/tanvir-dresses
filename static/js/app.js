@@ -127,10 +127,6 @@
       await openOrdersView();
       return;
     }
-    if (raw === "#supplier") {
-      window.location.assign("/supplier");
-      return;
-    }
     showView("viewHome");
   }
 
@@ -179,7 +175,7 @@
 
     if (state.user) {
       const first = state.user.name.split(" ")[0];
-      $("navProfileLabel").textContent = state.user.role === "supplier" ? `${first} (Seller)` : first;
+      $("navProfileLabel").textContent = first;
     } else {
       $("navProfileLabel").textContent = "Sign In";
     }
@@ -287,10 +283,9 @@
       $("emptyCatalogEmoji").textContent = isCatalogEmpty ? "🛍️" : "🔎";
       $("emptyCatalogTitle").textContent = isCatalogEmpty ? "No products listed yet" : "No matching products found";
       $("emptyCatalogText").textContent = isCatalogEmpty
-        ? "Add real clothing listings from Supplier Studio to showcase products here."
+        ? "Fresh clothing collections are being added—check back soon!"
         : "Try clearing some filters or searching another keyword like Saree, Kurti, or Shirt.";
       $("emptyResetBtn").classList.toggle("hidden", isCatalogEmpty);
-      $("emptySupplierCta")?.classList.toggle("hidden", !isCatalogEmpty);
       empty.classList.remove("hidden");
       return;
     }
@@ -832,16 +827,11 @@
         <div class="detail-card" style="margin-bottom:14px;">
           <h4>${esc(user.name)}</h4>
           <p class="muted-text">${esc(user.email)} · ${esc(user.phone || "No phone added")}</p>
-          <span class="status-pill">${user.role === "supplier" ? `Supplier · ${esc(user.shop_name)}` : "Buyer Account"}</span>
+          <span class="status-pill">Signed-in Account</span>
         </div>
         <div style="display:grid; gap:10px;">
           <button type="button" class="btn btn-secondary" id="accountOrdersBtn">📦 View My Orders</button>
           <button type="button" class="btn btn-secondary" id="accountWishlistBtn">♡ View Wishlist</button>
-          ${
-            user.role === "supplier"
-              ? `<button type="button" class="btn btn-primary" id="accountSupplierBtn">🏪 Open Supplier Studio</button>`
-              : `<button type="button" class="btn btn-outline" id="accountBecomeSupplierBtn">🏪 Become a Supplier (0% Commission)</button>`
-          }
           <button type="button" class="btn btn-danger-outline" id="logoutBtn">Sign Out</button>
         </div>
       `
@@ -888,23 +878,6 @@
           <div>
             <label class="field-label">Password</label>
             <input type="password" class="field-input" id="regPassword" minlength="6" required />
-          </div>
-        </div>
-        <div>
-          <label class="field-label">Account Type</label>
-          <select class="field-input" id="regRole">
-            <option value="buyer">Shopper / Reseller</option>
-            <option value="supplier">Supplier / Seller (0% Commission)</option>
-          </select>
-        </div>
-        <div id="regSupplierFields" class="form-grid-2 hidden">
-          <div>
-            <label class="field-label">Shop Name</label>
-            <input type="text" class="field-input" id="regShopName" placeholder="e.g. Vastra Creations" />
-          </div>
-          <div>
-            <label class="field-label">City &amp; State</label>
-            <input type="text" class="field-input" id="regShopCity" value="Surat, Gujarat" />
           </div>
         </div>
         <button type="submit" class="btn btn-primary btn-lg">Create Account</button>
@@ -1619,11 +1592,6 @@
         navigateTo("#wishlist");
         return;
       }
-      if (btnId === "accountSupplierBtn" || btnId === "accountBecomeSupplierBtn") {
-        closeModal();
-        window.location.assign("/supplier");
-        return;
-      }
       if (btnId === "logoutBtn") {
         await api("/api/auth/logout", { method: "POST", body: {} });
         closeModal();
@@ -1846,9 +1814,6 @@
         state.detail.resellEnabled = e.target.checked;
         renderProductDetail();
       }
-      if (e.target.id === "regRole") {
-        $("regSupplierFields").classList.toggle("hidden", e.target.value !== "supplier");
-      }
       if (e.target.name === "selectedAddress") {
         state.selectedAddressId = Number(e.target.value);
         document.querySelectorAll("#savedAddrList .return-option-card").forEach((el) => {
@@ -1960,9 +1925,7 @@
               phone: $("regPhone").value.trim(),
               email: $("regEmail").value.trim(),
               password: $("regPassword").value,
-              role: $("regRole").value,
-              shop_name: $("regShopName").value.trim(),
-              shop_city: $("regShopCity").value.trim(),
+              role: "buyer",
             },
           });
           closeModal();
