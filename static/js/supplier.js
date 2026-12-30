@@ -920,18 +920,24 @@
   function renderPaymentsView(dash) {
     const seller = dash.seller || state.user;
     const upiId = seller.upi_id || "";
+    const emailAddr = seller.email || "";
+    const emailDelivery = dash.email_delivery || {};
     const preview = dash.upi_preview_qr;
 
     return `
       <div class="overview-grid">
         <section class="panel-card">
           <div class="panel-head">
-            <h3>Seller UPI Payment Details</h3>
+            <h3>Seller UPI &amp; Order Email Settings</h3>
           </div>
           <p class="muted-text" style="margin-bottom:14px;">
-            Enter the UPI ID where buyers should pay when shopping your items online. Whenever a buyer picks <strong>UPI</strong> at checkout, TANVIR DRESSES generates a QR code locked to this UPI ID and their exact payable amount.
+            Enter the UPI ID for online buyer QR payments and the email address where new order &amp; shipping details should be delivered automatically.
           </p>
           <form id="supplierProfileForm" class="form-grid">
+            <div>
+              <label class="field-label">Order Notification Email *</label>
+              <input type="email" class="field-input" id="profEmail" value="${esc(emailAddr)}" placeholder="orders@yourshop.com" required />
+            </div>
             <div>
               <label class="field-label">Seller UPI ID *</label>
               <input type="text" class="field-input" id="profUpiId" value="${esc(upiId)}" placeholder="e.g. yourshop@okicici or 9876543210@ybl" />
@@ -946,8 +952,20 @@
                 <input type="text" class="field-input" id="profShopCity" value="${esc(seller.shop_city || "Surat, Gujarat")}" required />
               </div>
             </div>
-            <button type="submit" class="btn btn-primary">Save UPI ID &amp; Update QR Preview</button>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+              <button type="submit" class="btn btn-primary">Save Settings &amp; Update QR Preview</button>
+              <button type="button" class="btn btn-outline" id="sendTestEmailBtn">📧 Send Test Order Email</button>
+            </div>
           </form>
+
+          <div class="detail-box" style="margin-top:16px;">
+            <h4>Automatic Order Email Status</h4>
+            ${
+              emailDelivery.configured
+                ? `<div style="font-size:0.88rem;"><span class="status-pill Paid">Active (${esc(emailDelivery.provider)})</span> New orders will be emailed to <strong>${esc(emailAddr)}</strong>.</div>`
+                : `<div style="font-size:0.88rem;"><span class="status-pill PendingUPI">Env Setup Required</span> Add <code>SMTP_USER</code> + <code>SMTP_PASS</code> (Gmail App Password) or <code>RESEND_API_KEY</code> in your <code>.env</code> / Vercel Environment Variables so order emails deliver to <strong>${esc(emailAddr)}</strong>.</div>`
+            }
+          </div>
         </section>
 
         <section class="panel-card">
@@ -1623,6 +1641,22 @@
         printTransactionsPdf(state.dashboard);
         return;
       }
+      if (e.target.id === "sendTestEmailBtn") {
+        const btn = e.target;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Sending...";
+        try {
+          const res = await api("/api/supplier/test-email", { method: "POST", body: {} });
+          toast(`Test order email sent to ${res.to} via ${res.provider}!`);
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+        return;
+      }
       if (e.target.id === "clearTxnFiltersBtn") {
         state.txnDateFrom = "";
         state.txnDateTo = "";
@@ -1839,6 +1873,7 @@
           const res = await api("/api/supplier/profile", {
             method: "PATCH",
             body: {
+              email: $("profEmail").value.trim(),
               upi_id: $("profUpiId").value.trim(),
               shop_name: $("profShopName").value.trim(),
               shop_city: $("profShopCity").value.trim(),
@@ -1847,7 +1882,10 @@
           state.user = res.user;
           state.dashboard.seller = res.user;
           state.dashboard.upi_preview_qr = res.preview_qr;
-          toast(res.user.upi_id ? `Saved UPI ID: ${res.user.upi_id}` : "Seller profile updated.");
+          if (state.dashboard.email_delivery) {
+            state.dashboard.email_delivery.recipient_email = res.user.email || "";
+          }
+          toast(res.user.upi_id ? `Saved settings (Orders -> ${res.user.email})` : "Seller profile updated.");
           renderWorkspace();
         } catch (err) {
           toast(err.message, "error");

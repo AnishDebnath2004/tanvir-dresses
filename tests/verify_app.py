@@ -1231,6 +1231,7 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                         "uploaded_media": "mongodb",
                         "cart_and_sessions": "redis:upstash",
                         "search_engine": "elasticsearch",
+                        "email_delivery": "unconfigured",
                         "forced_sqlite": False,
                     },
                 )
@@ -1377,6 +1378,328 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                 self.assertEqual(sup_dash["orders"][0]["payment_status"], "Pending UPI")
                 self.assertEqual(sup_dash["orders"][0]["customer_phone"], "9811122233")
                 self.assertEqual(sup_dash["orders"][0]["shipping_address"]["pincode"], "700091")
+
+
+class SellerOrderEmailTests(unittest.TestCase):
+    def test_10_seller_order_email_delivery_and_resilience(self) -> None:
+        import mailer
+
+        with (
+            patch.dict(os.environ, {"TANVIR_FORCE_SQLITE": "1"}, clear=False),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            tmp_db = Path(td) / "email_test.db"
+            seed_database(tmp_db)
+
+            # Register Seller A & Seller B and publish one product each
+            _, sup_a_reg, ck_a = api_handlers.handle_api_request(
+                "POST",
+                "/api/auth/register",
+                "",
+                None,
+                {
+                    "name": "Alpha Owner",
+                    "email": "alpha@shop.com",
+                    "password": "Password123",
+                    "role": "supplier",
+                    "shop_name": "Alpha Studio",
+                    "upi_id": "alpha@okicici",
+                },
+                db_path=tmp_db,
+            )
+            hdr_a = "; ".join(f"{k}={v}" for k, v in ck_a if v)
+
+            _, sup_b_reg, ck_b = api_handlers.handle_api_request(
+                "POST",
+                "/api/auth/register",
+                "",
+                None,
+                {
+                    "name": "Beta Owner",
+                    "email": "beta@shop.com",
+                    "password": "Password123",
+                    "role": "supplier",
+                    "shop_name": "Beta Looms",
+                    "upi_id": "beta@oksbi",
+                },
+                db_path=tmp_db,
+            )
+            hdr_b = "; ".join(f"{k}={v}" for k, v in ck_b if v)
+
+            # Seller A updates notification email without wiping UPI ID
+            st, upd_prof, _ = api_handlers.handle_api_request(
+                "PATCH",
+                "/api/supplier/profile",
+                "",
+                hdr_a,
+                {"email": "alerts-alpha@shop.com"},
+                db_path=tmp_db,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(upd_prof["user"]["email"], "alerts-alpha@shop.com")
+            self.assertEqual(upd_prof["user"]["upi_id"], "alpha@okicici")
+
+            # Switching to another seller's email is rejected
+            with self.assertRaises(api_handlers.ApiError) as cm:
+                api_handlers.handle_api_request(
+                    "PATCH",
+                    "/api/supplier/profile",
+                    "",
+                    hdr_a,
+                    {"email": "beta@shop.com"},
+                    db_path=tmp_db,
+                )
+            self.assertEqual(cm.exception.status, 409)
+
+            _, p_a, _ = api_handlers.handle_api_request(
+                "POST",
+                "/api/supplier/products",
+                "",
+                hdr_a,
+                {
+                    "title": "Alpha Silk Saree",
+                    "category_slug": "women-ethnic",
+                    "subcategory": "Sarees",
+                    "description": "Festive woven saree.",
+                    "price": 799,
+                    "mrp": 1499,
+                    "stock": 10,
+                    "sizes": ["Free Size"],
+                    "colors": ["Crimson"],
+                },
+                db_path=tmp_db,
+            )
+            _, p_b, _ = api_handlers.handle_api_request(
+                "POST",
+                "/api/supplier/products",
+                "",
+                hdr_b,
+                {
+                    "title": "Beta Linen Kurta",
+                    "category_slug": "men",
+                    "subcategory": "Kurtas",
+                    "description": "Breathable summer kurta.",
+                    "price": 599,
+                    "mrp": 999,
+                    "stock": 10,
+                    "sizes": ["L"],
+                    "colors": ["Ivory"],
+                },
+                db_path=tmp_db,
+            )
+
+            buyer_jar: dict[str, str] = {}
+
+            def _apply_buyer_cookies(cookies_out):
+                for k, v in cookies_out:
+                    if v == "":
+                        buyer_jar.pop(k, None)
+                    else:
+                        buyer_jar[k] = v
+                return "; ".join(f"{k}={v}" for k, v in buyer_jar.items())
+
+            _, _, buyer_ck = api_handlers.handle_api_request(
+                "POST",
+                "/api/auth/register",
+                "",
+                None,
+                {"name": "Ritu Sen", "email": "ritu@example.com", "password": "Password123"},
+                db_path=tmp_db,
+            )
+            buyer_hdr = _apply_buyer_cookies(buyer_ck)
+            _, _, cart_ck1 = api_handlers.handle_api_request(
+                "POST", "/api/cart", "", buyer_hdr, {"product_id": p_a["product"]["id"], "quantity": 1}, db_path=tmp_db
+            )
+            buyer_hdr = _apply_buyer_cookies(cart_ck1)
+            _, _, cart_ck2 = api_handlers.handle_api_request(
+                "POST", "/api/cart", "", buyer_hdr, {"product_id": p_b["product"]["id"], "quantity": 2}, db_path=tmp_db
+            )
+            buyer_hdr = _apply_buyer_cookies(cart_ck2)
+
+            sent_emails: list[dict] = []
+
+            def _capture_send(cfg, *, to_email, subject, text_body, html_body, reply_to=""):
+                sent_emails.append(
+                    {
+                        "provider": cfg.get("provider"),
+                        "to": to_email,
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                    }
+                )
+
+            fake_cfg = {
+                "provider": "smtp",
+                "host": "smtp.gmail.com",
+                "port": 587,
+                "user": "mailer@tanvirdresses.com",
+                "password": "app-password",
+                "use_ssl": False,
+                "from_email": "mailer@tanvirdresses.com",
+            }
+            with patch.object(mailer, "get_email_config", return_value=fake_cfg), patch.object(
+                mailer, "dispatch_email", side_effect=_capture_send
+            ), patch.object(api_handlers, "get_email_config", return_value=fake_cfg):
+                st, ord_res, ord_ck = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/orders",
+                    "",
+                    buyer_hdr,
+                    {
+                        "payment_method": "UPI",
+                        "address": {
+                            "full_name": "Ritu Sen",
+                            "phone": "9830011223",
+                            "house": "45 Park Street",
+                            "street": "Mullick Bazar",
+                            "landmark": "Near Metro Gate",
+                            "pincode": "700016",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                    db_path=tmp_db,
+                )
+                buyer_hdr = _apply_buyer_cookies(ord_ck)
+                self.assertEqual(st, 201)
+                self.assertEqual(len(sent_emails), 2)
+                self.assertTrue(all(n["status"] == "sent" for n in ord_res["seller_email_notifications"]))
+                # Buyer response must never leak private seller login email
+                self.assertNotIn("alerts-alpha@shop.com", json.dumps(ord_res))
+
+                by_to = {m["to"]: m for m in sent_emails}
+                self.assertIn("alerts-alpha@shop.com", by_to)
+                self.assertIn("beta@shop.com", by_to)
+
+                alpha_mail = by_to["alerts-alpha@shop.com"]
+                self.assertIn(ord_res["order"]["order_number"], alpha_mail["subject"])
+                self.assertIn("Alpha Silk Saree", alpha_mail["text"])
+                self.assertNotIn("Beta Linen Kurta", alpha_mail["text"])
+                self.assertIn("9830011223", alpha_mail["text"])
+                self.assertIn("45 Park Street, Mullick Bazar", alpha_mail["text"])
+                self.assertIn("700016", alpha_mail["text"])
+                self.assertIn("Crimson", alpha_mail["html"])
+
+                beta_mail = by_to["beta@shop.com"]
+                self.assertIn("Beta Linen Kurta", beta_mail["text"])
+                self.assertNotIn("Alpha Silk Saree", beta_mail["text"])
+
+                # UPI payment confirmation triggers a Paid confirmation email too
+                sent_emails.clear()
+                st, _, _ = api_handlers.handle_api_request(
+                    "POST", f"/api/orders/{ord_res['order']['id']}/confirm-payment", "", buyer_hdr, {}, db_path=tmp_db
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(len(sent_emails), 2)
+                self.assertIn("UPI Payment Confirmed", sent_emails[0]["subject"])
+
+                # Test email endpoint sends sample notification to updated email
+                sent_emails.clear()
+                st, test_res, _ = api_handlers.handle_api_request(
+                    "POST", "/api/supplier/test-email", "", hdr_a, {}, db_path=tmp_db
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(test_res["to"], "alerts-alpha@shop.com")
+                self.assertEqual(len(sent_emails), 1)
+
+            # Resilience: SMTP error during checkout never fails the buyer's order
+            _, _, cart_ck3 = api_handlers.handle_api_request(
+                "POST", "/api/cart", "", buyer_hdr, {"product_id": p_a["product"]["id"], "quantity": 1}, db_path=tmp_db
+            )
+            buyer_hdr = _apply_buyer_cookies(cart_ck3)
+
+            def _failing_send(*args, **kwargs):
+                raise RuntimeError("SMTP connection refused")
+
+            with patch.object(mailer, "get_email_config", return_value=fake_cfg), patch.object(
+                mailer, "dispatch_email", side_effect=_failing_send
+            ):
+                st, res_fail_mail, _ = api_handlers.handle_api_request(
+                    "POST",
+                    "/api/orders",
+                    "",
+                    buyer_hdr,
+                    {
+                        "payment_method": "COD",
+                        "address": {
+                            "full_name": "Ritu Sen",
+                            "phone": "9830011223",
+                            "house": "45 Park Street",
+                            "street": "Mullick Bazar",
+                            "pincode": "700016",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 201)
+                self.assertEqual(res_fail_mail["seller_email_notifications"][0]["status"], "failed")
+
+            # Verify SMTP and Resend transport adapters execute cleanly with mocked stdlib clients
+            sent_smtp_msgs = []
+
+            class _FakeSMTP:
+                def __init__(self, host, port, timeout=None):
+                    self.host = host
+                    self.port = port
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def ehlo(self):
+                    pass
+
+                def starttls(self, context=None):
+                    pass
+
+                def login(self, user, password):
+                    self.logged_in = (user, password)
+
+                def send_message(self, msg):
+                    sent_smtp_msgs.append(msg)
+
+            with patch("smtplib.SMTP", _FakeSMTP):
+                mailer.dispatch_email(
+                    fake_cfg,
+                    to_email="alerts-alpha@shop.com",
+                    subject="SMTP Test",
+                    text_body="Hello",
+                    html_body="<p>Hello</p>",
+                )
+            self.assertEqual(len(sent_smtp_msgs), 1)
+            self.assertEqual(sent_smtp_msgs[0]["To"], "alerts-alpha@shop.com")
+
+            resend_reqs = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return b'{"id":"email_123"}'
+
+            def _fake_urlopen(req, timeout=None):
+                resend_reqs.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                mailer.dispatch_email(
+                    {"provider": "resend", "api_key": "re_test_123", "from_email": "orders@tanvirdresses.com"},
+                    to_email="beta@shop.com",
+                    subject="Resend Test",
+                    text_body="Hi",
+                    html_body="<p>Hi</p>",
+                )
+            self.assertEqual(len(resend_reqs), 1)
+            self.assertEqual(resend_reqs[0]["to"], ["beta@shop.com"])
 
 
 if __name__ == "__main__":

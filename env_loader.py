@@ -129,9 +129,49 @@ def elasticsearch_configured() -> bool:
     return bool(get_elasticsearch_config())
 
 
+def get_email_config() -> dict[str, Any]:
+    """Return email transport config for Resend HTTPS API or SMTP (Gmail / custom)."""
+    if force_sqlite_enabled():
+        return {}
+    resend_key = _env("RESEND_API_KEY")
+    from_addr = _env("EMAIL_FROM", "SMTP_FROM", "RESEND_FROM")
+    if resend_key:
+        return {
+            "provider": "resend",
+            "api_key": resend_key,
+            "from_email": from_addr or "TANVIR DRESSES <onboarding@resend.dev>",
+        }
+    smtp_user = _env("SMTP_USER", "SMTP_USERNAME")
+    smtp_pass = _env("SMTP_PASS", "SMTP_PASSWORD")
+    smtp_host = _env("SMTP_HOST") or ("smtp.gmail.com" if (smtp_user and smtp_pass) else "")
+    if smtp_host:
+        port_raw = _env("SMTP_PORT", default="587")
+        try:
+            port = int(port_raw)
+        except ValueError:
+            port = 587
+        use_ssl_raw = _env("SMTP_USE_SSL").lower()
+        use_ssl = (port == 465) if not use_ssl_raw else (use_ssl_raw in {"1", "true", "yes", "on"})
+        return {
+            "provider": "smtp",
+            "host": smtp_host,
+            "port": port,
+            "user": smtp_user,
+            "password": smtp_pass,
+            "use_ssl": use_ssl,
+            "from_email": from_addr or smtp_user or "no-reply@tanvirdresses.com",
+        }
+    return {}
+
+
+def email_configured() -> bool:
+    return bool(get_email_config())
+
+
 def storage_status() -> dict[str, Any]:
     """Return non-secret backend status summary for health diagnostics."""
     redis_cfg = get_redis_config()
+    email_cfg = get_email_config()
     return {
         "users_orders_payments": "supabase" if supabase_configured() else "sqlite",
         "product_catalogue": "mongodb" if mongodb_configured() else "sqlite",
@@ -142,5 +182,6 @@ def storage_status() -> dict[str, Any]:
             if elasticsearch_configured()
             else ("mongodb" if mongodb_configured() else "sqlite")
         ),
+        "email_delivery": email_cfg.get("provider", "unconfigured"),
         "forced_sqlite": force_sqlite_enabled(),
     }

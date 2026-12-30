@@ -38,7 +38,8 @@ from backends import (
     MarketplaceStore,
 )
 from db import BASE_DIR, IS_VERCEL, db_session
-from env_loader import storage_status
+from env_loader import get_email_config, storage_status
+from mailer import notify_sellers_of_order, send_test_seller_email
 from qr import build_upi_uri, qr_svg_data_uri
 
 UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
@@ -373,6 +374,26 @@ def _validate_upi_id(raw: Any, *, required: bool = False) -> str:
     if not UPI_ID_RE.match(val):
         raise ApiError(400, "Enter a valid UPI ID (e.g. name@okicici, shop@oksbi, mobile@ybl).")
     return val
+
+
+def _validate_email_address(raw: Any) -> str:
+    val = _clean_str(raw, "Email", max_len=120).lower()
+    if "@" not in val or "." not in val.split("@")[-1]:
+        raise ApiError(400, "Please enter a valid email address.")
+    return val
+
+
+def _notify_order_sellers(
+    store: MarketplaceStore,
+    order_row: dict[str, Any],
+    *,
+    event: str = "placed",
+) -> list[dict[str, Any]]:
+    """Notify every seller represented in an order via email (non-fatal on transport error)."""
+    items = order_row.get("items") or []
+    seller_ids = sorted({int(it["seller_id"]) for it in items if it.get("seller_id") is not None})
+    sellers_by_id = store.users_orders.get_users_by_ids(seller_ids)
+    return notify_sellers_of_order(order_row, sellers_by_id, event=event)
 
 
 def _build_upi_payment_entries(
@@ -957,13 +978,11 @@ def _dispatch_api_request(
         # ------------------------------------------------------------------
         if method == "POST" and path == "/api/auth/register":
             name = _clean_str(payload.get("name"), "Full name", max_len=80)
-            email = _clean_str(payload.get("email"), "Email", max_len=120).lower()
+            email = _validate_email_address(payload.get("email"))
             phone = _clean_str(payload.get("phone"), "Phone", required=False, max_len=20)
             password = _clean_str(payload.get("password"), "Password", max_len=120)
             if len(password) < 6:
                 raise ApiError(400, "Password must be at least 6 characters.")
-            if "@" not in email or "." not in email.split("@")[-1]:
-                raise ApiError(400, "Please enter a valid email address.")
             if phone and not PHONE_RE.match(phone):
                 raise ApiError(400, "Phone must be a valid 10-digit Indian mobile number.")
 
@@ -1601,7 +1620,15 @@ def _dispatch_api_request(
 
             store.state.clear_cart(owner_key)
             cookies_out.append((CART_COOKIE, encode_cart_cookie(owner_key, [])))
-            return 201, {"order": _serialize_order(created_order)}, cookies_out
+            email_notifications = _notify_order_sellers(store, created_order, event="placed")
+            return (
+                201,
+                {
+                    "order": _serialize_order(created_order),
+                    "seller_email_notifications": email_notifications,
+                },
+                cookies_out,
+            )
 
         order_detail_match = re.fullmatch(r"/api/orders/(\d+)", path)
         if method == "GET" and order_detail_match:
@@ -1641,13 +1668,17 @@ def _dispatch_api_request(
             if row["status"] == "Cancelled":
                 raise ApiError(400, "Cancelled order cannot be paid.")
             tracking = _json_loads(row["tracking_steps_json"], [])
-            if row["payment_status"] != "Paid":
+            was_unpaid = row["payment_status"] != "Paid"
+            if was_unpaid:
                 tracking.append({"step": row["status"], "time": utc_iso(), "note": "UPI payment confirmed by customer"})
             updated = store.users_orders.update_order(
                 oid,
                 {"payment_status": "Paid", "tracking_steps_json": json.dumps(tracking)},
             )
-            return 200, {"order": _serialize_order(updated or row)}, cookies_out
+            order_after = updated or row
+            if was_unpaid:
+                _notify_order_sellers(store, order_after, event="payment_confirmed")
+            return 200, {"order": _serialize_order(order_after)}, cookies_out
 
         # ------------------------------------------------------------------
         # Supplier Hub
@@ -1699,6 +1730,7 @@ def _dispatch_api_request(
                         "qr_data_uri": qr_svg_data_uri(sample_uri, scale=5, border=3),
                     }
 
+                email_cfg = get_email_config()
                 return (
                     200,
                     {
@@ -1723,6 +1755,11 @@ def _dispatch_api_request(
                             "cancelled_revenue": sum(it["line_total"] for it in seller_orders if it["item_status"] == "Cancelled"),
                         },
                         "seller": user,
+                        "email_delivery": {
+                            "configured": bool(email_cfg),
+                            "provider": email_cfg.get("provider", "unconfigured"),
+                            "recipient_email": user.get("email") or "",
+                        },
                         "upi_preview_qr": upi_preview_qr,
                         "products": products,
                         "orders": seller_orders,
@@ -1731,13 +1768,25 @@ def _dispatch_api_request(
                 )
 
             if method == "PATCH" and path == "/api/supplier/profile":
-                upi_id = _validate_upi_id(payload.get("upi_id"), required=False)
+                upi_id = _validate_upi_id(
+                    payload["upi_id"] if "upi_id" in payload else user.get("upi_id"),
+                    required=False,
+                )
                 shop_name = _clean_str(payload.get("shop_name", user["shop_name"] or user["name"]), "Shop name", max_len=80)
                 shop_city = _clean_str(payload.get("shop_city", user["shop_city"] or "Surat, Gujarat"), "City", max_len=80)
-                updated_row = store.users_orders.update_user(
-                    user["id"],
-                    {"upi_id": upi_id, "shop_name": shop_name, "shop_city": shop_city},
-                ) or user
+                upd_fields: dict[str, Any] = {
+                    "upi_id": upi_id,
+                    "shop_name": shop_name,
+                    "shop_city": shop_city,
+                }
+                if "email" in payload:
+                    new_email = _validate_email_address(payload.get("email"))
+                    if new_email != str(user.get("email") or "").lower():
+                        existing_owner = store.users_orders.get_user_by_email(new_email)
+                        if existing_owner and int(existing_owner["id"]) != int(user["id"]):
+                            raise ApiError(409, "Another account is already using this email address.")
+                        upd_fields["email"] = new_email
+                updated_row = store.users_orders.update_user(user["id"], upd_fields) or user
                 store.reindex_seller_products(updated_row)
                 updated_user = serialize_user(updated_row)
                 preview_qr = None
@@ -1755,6 +1804,17 @@ def _dispatch_api_request(
                         "qr_data_uri": qr_svg_data_uri(sample_uri, scale=5, border=3),
                     }
                 return 200, {"user": updated_user, "preview_qr": preview_qr}, cookies_out
+
+            if method == "POST" and path == "/api/supplier/test-email":
+                try:
+                    result = send_test_seller_email(user)
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+                except RuntimeError as exc:
+                    raise ApiError(400, str(exc)) from exc
+                except Exception as exc:
+                    raise ApiError(502, f"Email delivery failed: {exc}") from exc
+                return 200, result, cookies_out
 
             if method == "POST" and path == "/api/supplier/upload":
                 filename = str(payload.get("filename") or "upload.png")
