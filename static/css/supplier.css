@@ -928,19 +928,23 @@ code {
 }
 
 .status-pill.Paid,
-.status-pill.InStock {
+.status-pill.InStock,
+.status-pill.sent {
   background: var(--green-soft);
   color: var(--green);
 }
 
 .status-pill.PendingUPI,
 .status-pill.PendingCOD,
-.status-pill.LowStock {
+.status-pill.LowStock,
+.status-pill.skipped_unconfigured,
+.status-pill.no_seller_email {
   background: var(--amber-soft);
   color: var(--amber);
 }
 
-.status-pill.OutOfStock {
+.status-pill.OutOfStock,
+.status-pill.failed {
   background: var(--red-soft);
   color: var(--red);
 }

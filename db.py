@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
     upi_id TEXT DEFAULT '',
     shop_rating REAL NOT NULL DEFAULT 4.4,
     shop_followers INTEGER NOT NULL DEFAULT 150,
+    low_stock_threshold INTEGER NOT NULL DEFAULT 10,
     created_at TEXT NOT NULL
 );
 
@@ -181,11 +182,27 @@ CREATE TABLE IF NOT EXISTS seller_follows (
     PRIMARY KEY (owner_key, seller_id)
 );
 
+CREATE TABLE IF NOT EXISTS email_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seller_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    order_number TEXT NOT NULL DEFAULT '',
+    recipient_email TEXT NOT NULL,
+    event_type TEXT NOT NULL DEFAULT 'placed',
+    subject TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'unconfigured',
+    status TEXT NOT NULL,
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_slug);
 CREATE INDEX IF NOT EXISTS idx_products_active ON products(is_active);
 CREATE INDEX IF NOT EXISTS idx_cart_owner ON cart_items(owner_key);
 CREATE INDEX IF NOT EXISTS idx_orders_owner ON orders(owner_key);
 CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id);
+CREATE INDEX IF NOT EXISTS idx_email_logs_seller ON email_logs(seller_id);
+CREATE INDEX IF NOT EXISTS idx_email_logs_order ON email_logs(order_id);
 """
 
 
@@ -228,6 +245,8 @@ def init_db(db_path: str | Path | None = None) -> None:
         user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "upi_id" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN upi_id TEXT DEFAULT ''")
+        if "low_stock_threshold" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN low_stock_threshold INTEGER NOT NULL DEFAULT 10")
         order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
         if "packaging_fee" not in order_cols:
             conn.execute("ALTER TABLE orders ADD COLUMN packaging_fee REAL NOT NULL DEFAULT 0")

@@ -991,6 +991,7 @@ class _FakeSupabaseRest:
                 "reviews",
                 "orders",
                 "order_items",
+                "email_logs",
             )
         }
         self.seq: dict[str, int] = {t: 0 for t in self.tables}
@@ -1382,6 +1383,49 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
                 self.assertEqual(sup_dash["orders"][0]["customer_phone"], "9811122233")
                 self.assertEqual(sup_dash["orders"][0]["shipping_address"]["pincode"], "700091")
 
+                # Order email delivery log & per-seller low_stock_threshold persist in Supabase
+                self.assertEqual(len(sb.tables["email_logs"]), 1)
+                self.assertEqual(len(sup_dash["email_logs"]), 1)
+                self.assertEqual(sup_dash["email_logs"][0]["recipient_email"], "meera@example.com")
+                self.assertEqual(sup_dash["email_logs"][0]["status"], "skipped_unconfigured")
+
+                st, prof_thr, _ = api_handlers.handle_api_request(
+                    "PATCH",
+                    "/api/supplier/profile",
+                    "",
+                    sup_cookie_hdr,
+                    {"low_stock_threshold": 2},
+                    db_path=tmp_db,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(prof_thr["user"]["low_stock_threshold"], 2)
+                self.assertEqual(sb.tables["users"][0]["low_stock_threshold"], 2)
+
+                st, sup_dash2, _ = api_handlers.handle_api_request(
+                    "GET", "/api/supplier/dashboard", "", sup_cookie_hdr, None, db_path=tmp_db
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(sup_dash2["stats"]["low_stock_threshold"], 2)
+                self.assertEqual(sup_dash2["stats"]["low_stock_count"], 0)
+
+        # Graceful 503 resilience when Supabase email_logs table has not been migrated yet
+        unmigrated_sb = _FakeSupabaseRest()
+        unmigrated_sb.tables.pop("email_logs", None)
+        unmigrated_store = backends.SupabaseUserOrderStore(
+            "https://unmigrated.supabase.co", "sb_secret_unm", transport=unmigrated_sb.handle
+        )
+        self.assertIsNone(
+            unmigrated_store.create_email_log(
+                {
+                    "seller_id": 1,
+                    "recipient_email": "x@y.com",
+                    "subject": "Test",
+                    "status": "sent",
+                }
+            )
+        )
+        self.assertEqual(unmigrated_store.list_email_logs(1), [])
+
 
 class SellerOrderEmailTests(unittest.TestCase):
     def test_10_seller_order_email_delivery_and_resilience(self) -> None:
@@ -1639,6 +1683,31 @@ class SellerOrderEmailTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 201)
                 self.assertEqual(res_fail_mail["seller_email_notifications"][0]["status"], "failed")
+
+            # Verify persisted email_logs (placed, payment_confirmed, test, failed) and saved low_stock_threshold
+            st, thr_res, _ = api_handlers.handle_api_request(
+                "PATCH",
+                "/api/supplier/profile",
+                "",
+                hdr_a,
+                {"low_stock_threshold": 15},
+                db_path=tmp_db,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(thr_res["user"]["low_stock_threshold"], 15)
+
+            st, dash_a, _ = api_handlers.handle_api_request(
+                "GET", "/api/supplier/dashboard", "", hdr_a, None, db_path=tmp_db
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(dash_a["stats"]["low_stock_threshold"], 15)
+            self.assertEqual(dash_a["stats"]["low_stock_count"], 1)  # p_a remaining stock = 8 <= 15
+            logs = dash_a["email_logs"]
+            self.assertEqual(len(logs), 4)
+            self.assertEqual(logs[0]["status"], "failed")
+            self.assertIn("SMTP connection refused", logs[0]["error_message"])
+            self.assertEqual({lg["event_type"] for lg in logs}, {"placed", "payment_confirmed", "test"})
+            self.assertTrue(all(lg["recipient_email"] == "alerts-alpha@shop.com" for lg in logs))
 
             # Verify SMTP and Resend transport adapters execute cleanly with mocked stdlib clients
             sent_smtp_msgs = []

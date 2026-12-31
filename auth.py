@@ -84,6 +84,7 @@ def serialize_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "upi_id": (row["upi_id"] if "upi_id" in keys else "") or "",
         "shop_rating": float(row["shop_rating"] or 4.4),
         "shop_followers": int(row["shop_followers"] or 0),
+        "low_stock_threshold": int(row["low_stock_threshold"] if "low_stock_threshold" in keys and row["low_stock_threshold"] is not None else 10),
         "created_at": row["created_at"],
     }
 

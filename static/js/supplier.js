@@ -171,6 +171,9 @@
         if (Array.isArray(state.dashboard.categories) && state.dashboard.categories.length) {
           state.categories = state.dashboard.categories;
         }
+        if (state.dashboard?.stats?.low_stock_threshold != null) {
+          state.lowStockThreshold = Number(state.dashboard.stats.low_stock_threshold);
+        }
         renderWorkspace();
         return;
       }
@@ -939,7 +942,13 @@
     const upiId = seller.upi_id || "";
     const emailAddr = seller.email || "";
     const emailDelivery = dash.email_delivery || {};
+    const emailLogs = Array.isArray(dash.email_logs) ? dash.email_logs : [];
     const preview = dash.upi_preview_qr;
+    const eventLabels = {
+      placed: "Order Placed",
+      payment_confirmed: "UPI Confirmed",
+      test: "Test Email",
+    };
 
     return `
       <div class="overview-grid">
@@ -1006,6 +1015,46 @@
           </div>
         </section>
       </div>
+
+      <section class="panel-card">
+        <div class="panel-head">
+          <h3>Order Email Delivery Logs</h3>
+          <span class="muted-text" style="font-size:0.84rem;">Stored in database (latest ${emailLogs.length})</span>
+        </div>
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Date &amp; Time</th><th>Order / Event</th><th>Recipient Email</th><th>Subject</th><th>Provider</th><th>Delivery Status</th></tr>
+            </thead>
+            <tbody>
+              ${
+                emailLogs.length
+                  ? emailLogs
+                      .map((lg) => {
+                        const stCls = statusClass(lg.status);
+                        return `
+                          <tr>
+                            <td>${esc(fmtDateTime(lg.created_at))}</td>
+                            <td>
+                              <strong>${esc(lg.order_number || "—")}</strong>
+                              <div class="muted-text" style="font-size:0.78rem;">${esc(eventLabels[lg.event_type] || lg.event_type)}</div>
+                            </td>
+                            <td>${esc(lg.recipient_email || "—")}</td>
+                            <td style="max-width:260px;">${esc(lg.subject || "—")}</td>
+                            <td><code>${esc(lg.provider || "unconfigured")}</code></td>
+                            <td>
+                              <span class="status-pill ${stCls}">${esc(lg.status)}</span>
+                              ${lg.error_message ? `<div class="muted-text" style="font-size:0.76rem; margin-top:3px;">${esc(lg.error_message)}</div>` : ""}
+                            </td>
+                          </tr>`;
+                      })
+                      .join("")
+                  : `<tr><td colspan="6" style="text-align:center; padding:22px;" class="muted-text">No order email logs recorded yet. Place an order or click "Send Test Order Email".</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
     `;
   }
 
@@ -1671,6 +1720,9 @@
         } finally {
           btn.disabled = false;
           btn.textContent = origText;
+          if (state.user && state.user.role === "supplier") {
+            await bootstrap();
+          }
         }
         return;
       }
@@ -1807,8 +1859,28 @@
         startImageUpload(e.target.files[0], "ep");
       } else if (e.target.id === "lowStockThresholdInput") {
         const val = Math.max(0, Math.min(1000, Math.round(Number(e.target.value || 0))));
-        state.lowStockThreshold = Number.isNaN(val) ? 10 : val;
+        const cleanVal = Number.isNaN(val) ? 10 : val;
+        state.lowStockThreshold = cleanVal;
         renderWorkspace();
+        api("/api/supplier/profile", {
+          method: "PATCH",
+          body: { low_stock_threshold: cleanVal },
+        })
+          .then((res) => {
+            if (res?.user) {
+              state.user = res.user;
+              if (state.dashboard) {
+                state.dashboard.seller = res.user;
+                if (state.dashboard.stats) {
+                  state.dashboard.stats.low_stock_threshold = cleanVal;
+                }
+              }
+            }
+            toast(`Saved Low-Stock alert threshold (≤ ${cleanVal}).`);
+          })
+          .catch((err) => {
+            toast(err.message, "error");
+          });
       } else if (e.target.id === "txnDateFrom") {
         state.txnDateFrom = e.target.value;
         renderWorkspace();

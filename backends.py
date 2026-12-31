@@ -98,6 +98,7 @@ def _normalize_user_row(row: Any) -> dict[str, Any]:
     d["upi_id"] = str(d.get("upi_id") or "")
     d["shop_rating"] = float(d.get("shop_rating") if d.get("shop_rating") is not None else 4.4)
     d["shop_followers"] = int(d.get("shop_followers") if d.get("shop_followers") is not None else 150)
+    d["low_stock_threshold"] = int(d["low_stock_threshold"]) if d.get("low_stock_threshold") is not None else 10
     d["created_at"] = str(d.get("created_at") or "")
     return d
 
@@ -210,6 +211,22 @@ def _normalize_review_row(row: Any) -> dict[str, Any]:
     d["rating"] = int(d["rating"])
     d["verified_purchase"] = 1 if int(bool(d.get("verified_purchase"))) else 0
     d["helpful_count"] = int(d.get("helpful_count") or 0)
+    return d
+
+
+def _normalize_email_log_row(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["id"] = int(d["id"])
+    d["seller_id"] = int(d["seller_id"])
+    d["order_id"] = int(d["order_id"]) if d.get("order_id") is not None else None
+    d["order_number"] = str(d.get("order_number") or "")
+    d["recipient_email"] = str(d.get("recipient_email") or "")
+    d["event_type"] = str(d.get("event_type") or "placed")
+    d["subject"] = str(d.get("subject") or "")
+    d["provider"] = str(d.get("provider") or "unconfigured")
+    d["status"] = str(d.get("status") or "")
+    d["error_message"] = str(d.get("error_message") or "")
+    d["created_at"] = str(d.get("created_at") or "")
     return d
 
 
@@ -1047,6 +1064,44 @@ class SupabaseUserOrderStore:
                 payload=order_fields,
             )
 
+    # -- Email Delivery Logs --
+
+    def create_email_log(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        payload = {
+            "seller_id": int(data["seller_id"]),
+            "order_id": int(data["order_id"]) if data.get("order_id") is not None else None,
+            "order_number": str(data.get("order_number") or ""),
+            "recipient_email": str(data.get("recipient_email") or ""),
+            "event_type": str(data.get("event_type") or "placed"),
+            "subject": str(data.get("subject") or ""),
+            "provider": str(data.get("provider") or "unconfigured"),
+            "status": str(data.get("status") or ""),
+            "error_message": str(data.get("error_message") or "")[:500],
+            "created_at": str(data.get("created_at") or _utc_iso()),
+        }
+        try:
+            rows = self._request("POST", "email_logs", payload=payload, prefer="return=representation")
+            return _normalize_email_log_row(rows[0]) if rows else None
+        except BackendError as exc:
+            if exc.status == 503:
+                _log_warn("Supabase email_logs table missing; run latest supabase_schema.sql to persist email logs.")
+                return None
+            raise
+
+    def list_email_logs(self, seller_id: int, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        try:
+            rows = self._request(
+                "GET",
+                "email_logs",
+                f"select=*&{self._q_eq('seller_id', int(seller_id))}&order=id.desc&limit={lim}",
+            ) or []
+            return [_normalize_email_log_row(r) for r in rows]
+        except BackendError as exc:
+            if exc.status == 503:
+                return []
+            raise
+
 
 class SqliteUserOrderStore:
     """SQLite implementation matching `SupabaseUserOrderStore`."""
@@ -1521,6 +1576,38 @@ class SqliteUserOrderStore:
                 f"UPDATE orders SET {cols} WHERE id = ?",
                 [*order_fields.values(), int(order_id)],
             )
+
+    def create_email_log(self, data: dict[str, Any]) -> dict[str, Any]:
+        cur = self.conn.execute(
+            """
+            INSERT INTO email_logs (
+                seller_id, order_id, order_number, recipient_email,
+                event_type, subject, provider, status, error_message, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(data["seller_id"]),
+                int(data["order_id"]) if data.get("order_id") is not None else None,
+                str(data.get("order_number") or ""),
+                str(data.get("recipient_email") or ""),
+                str(data.get("event_type") or "placed"),
+                str(data.get("subject") or ""),
+                str(data.get("provider") or "unconfigured"),
+                str(data.get("status") or ""),
+                str(data.get("error_message") or "")[:500],
+                str(data.get("created_at") or _utc_iso()),
+            ),
+        )
+        row = self.conn.execute("SELECT * FROM email_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _normalize_email_log_row(row)
+
+    def list_email_logs(self, seller_id: int, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        rows = self.conn.execute(
+            "SELECT * FROM email_logs WHERE seller_id = ? ORDER BY id DESC LIMIT ?",
+            (int(seller_id), lim),
+        ).fetchall()
+        return [_normalize_email_log_row(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------

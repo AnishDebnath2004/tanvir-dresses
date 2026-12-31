@@ -393,11 +393,42 @@ def _notify_order_sellers(
     *,
     event: str = "placed",
 ) -> list[dict[str, Any]]:
-    """Notify every seller represented in an order via email (non-fatal on transport error)."""
+    """Notify every seller represented in an order via email and persist email logs."""
     items = order_row.get("items") or []
     seller_ids = sorted({int(it["seller_id"]) for it in items if it.get("seller_id") is not None})
     sellers_by_id = store.users_orders.get_users_by_ids(seller_ids)
-    return notify_sellers_of_order(order_row, sellers_by_id, event=event)
+    results = notify_sellers_of_order(order_row, sellers_by_id, event=event)
+    now_iso = utc_iso()
+    order_id = int(order_row["id"]) if order_row.get("id") is not None else None
+    order_number = str(order_row.get("order_number") or "")
+    public_results: list[dict[str, Any]] = []
+
+    for r in results:
+        try:
+            store.users_orders.create_email_log(
+                {
+                    "seller_id": int(r["seller_id"]),
+                    "order_id": order_id,
+                    "order_number": order_number,
+                    "recipient_email": str(r.get("recipient_email") or ""),
+                    "event_type": event,
+                    "subject": str(r.get("subject") or ""),
+                    "provider": str(r.get("provider") or "unconfigured"),
+                    "status": str(r.get("status") or ""),
+                    "error_message": str(r.get("error") or ""),
+                    "created_at": now_iso,
+                }
+            )
+        except Exception:
+            pass
+        public_results.append(
+            {
+                "seller_id": int(r["seller_id"]),
+                "shop_name": str(r.get("shop_name") or ""),
+                "status": str(r.get("status") or ""),
+            }
+        )
+    return public_results
 
 
 def _build_upi_payment_entries(
@@ -1849,11 +1880,15 @@ def _dispatch_api_request(
                     "shop_followers": user["shop_followers"],
                     "upi_id": user.get("upi_id", ""),
                 }
-                prod_rows, order_rows, categories = _run_parallel(
+                prod_rows, order_rows, categories, email_logs = _run_parallel(
                     store,
                     lambda: store.catalog.list_seller_products(user["id"]),
                     lambda: store.users_orders.list_supplier_order_rows(user["id"]),
                     lambda: _get_categories_payload(store),
+                    lambda: store.users_orders.list_email_logs(user["id"], limit=30),
+                )
+                seller_threshold = int(
+                    user.get("low_stock_threshold") if user.get("low_stock_threshold") is not None else LOW_STOCK_THRESHOLD
                 )
                 products = [
                     _serialize_product(store.hydrate_product(r, {user["id"]: seller_dict}))
@@ -1895,11 +1930,11 @@ def _dispatch_api_request(
                             "pending_orders": pending,
                             "shop_rating": user["shop_rating"],
                             "shop_followers": user["shop_followers"],
-                            "low_stock_threshold": LOW_STOCK_THRESHOLD,
+                            "low_stock_threshold": seller_threshold,
                             "total_stock_units": sum(int(p["stock"]) for p in products),
                             "inventory_value": sum(int(p["price"]) * int(p["stock"]) for p in products),
                             "inventory_mrp_value": sum(int(p["mrp"]) * int(p["stock"]) for p in products),
-                            "low_stock_count": sum(1 for p in products if 0 < int(p["stock"]) <= LOW_STOCK_THRESHOLD),
+                            "low_stock_count": sum(1 for p in products if 0 < int(p["stock"]) <= seller_threshold),
                             "out_of_stock_count": sum(1 for p in products if int(p["stock"]) == 0),
                             "upi_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "UPI"),
                             "cod_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "COD"),
@@ -1914,6 +1949,7 @@ def _dispatch_api_request(
                             "provider": email_cfg.get("provider", "unconfigured"),
                             "recipient_email": user.get("email") or "",
                         },
+                        "email_logs": email_logs,
                         "categories": categories,
                         "upi_preview_qr": upi_preview_qr,
                         "products": products,
@@ -1941,6 +1977,13 @@ def _dispatch_api_request(
                         if existing_owner and int(existing_owner["id"]) != int(user["id"]):
                             raise ApiError(409, "Another account is already using this email address.")
                         upd_fields["email"] = new_email
+                if "low_stock_threshold" in payload:
+                    upd_fields["low_stock_threshold"] = _require_int(
+                        payload.get("low_stock_threshold"),
+                        "Low-stock alert threshold",
+                        minimum=0,
+                        maximum=1000,
+                    )
                 updated_row = store.users_orders.update_user(user["id"], upd_fields) or user
                 store.reindex_seller_products(updated_row)
                 updated_user = serialize_user(updated_row)
@@ -1961,14 +2004,68 @@ def _dispatch_api_request(
                 return 200, {"user": updated_user, "preview_qr": preview_qr}, cookies_out
 
             if method == "POST" and path == "/api/supplier/test-email":
+                now_iso = utc_iso()
                 try:
                     result = send_test_seller_email(user)
                 except ValueError as exc:
                     raise ApiError(400, str(exc)) from exc
                 except RuntimeError as exc:
+                    try:
+                        store.users_orders.create_email_log(
+                            {
+                                "seller_id": int(user["id"]),
+                                "order_id": None,
+                                "order_number": "TD-SAMPLE01",
+                                "recipient_email": str(user.get("email") or ""),
+                                "event_type": "test",
+                                "subject": "[TANVIR DRESSES] New Order TD-SAMPLE01 from Sample Buyer",
+                                "provider": "unconfigured",
+                                "status": "skipped_unconfigured",
+                                "error_message": str(exc),
+                                "created_at": now_iso,
+                            }
+                        )
+                    except Exception:
+                        pass
                     raise ApiError(400, str(exc)) from exc
                 except Exception as exc:
+                    email_cfg = get_email_config()
+                    try:
+                        store.users_orders.create_email_log(
+                            {
+                                "seller_id": int(user["id"]),
+                                "order_id": None,
+                                "order_number": "TD-SAMPLE01",
+                                "recipient_email": str(user.get("email") or ""),
+                                "event_type": "test",
+                                "subject": "[TANVIR DRESSES] New Order TD-SAMPLE01 from Sample Buyer",
+                                "provider": str(email_cfg.get("provider") or "unconfigured"),
+                                "status": "failed",
+                                "error_message": str(exc),
+                                "created_at": now_iso,
+                            }
+                        )
+                    except Exception:
+                        pass
                     raise ApiError(502, f"Email delivery failed: {exc}") from exc
+
+                try:
+                    store.users_orders.create_email_log(
+                        {
+                            "seller_id": int(user["id"]),
+                            "order_id": None,
+                            "order_number": "TD-SAMPLE01",
+                            "recipient_email": str(result.get("to") or user.get("email") or ""),
+                            "event_type": "test",
+                            "subject": str(result.get("subject") or ""),
+                            "provider": str(result.get("provider") or "custom"),
+                            "status": "sent",
+                            "error_message": "",
+                            "created_at": now_iso,
+                        }
+                    )
+                except Exception:
+                    pass
                 return 200, result, cookies_out
 
             if method == "POST" and path == "/api/supplier/upload":

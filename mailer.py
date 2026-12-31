@@ -300,8 +300,19 @@ def notify_sellers_of_order(
         seller = sellers_by_id.get(sid) or {}
         shop_name = str(seller.get("shop_name") or seller.get("name") or seller_items[0].get("seller_shop_name") or "")
         seller_email = _clean_header(seller.get("email") or "")
+        provider = str(cfg.get("provider") or "unconfigured") if cfg else "unconfigured"
         if not seller_email or "@" not in seller_email:
-            results.append({"seller_id": sid, "shop_name": shop_name, "status": "no_seller_email"})
+            results.append(
+                {
+                    "seller_id": sid,
+                    "shop_name": shop_name,
+                    "recipient_email": seller_email,
+                    "event": event,
+                    "subject": "",
+                    "provider": provider,
+                    "status": "no_seller_email",
+                }
+            )
             continue
 
         subject, text_body, html_body = build_seller_order_email(
@@ -312,7 +323,17 @@ def notify_sellers_of_order(
         )
 
         if transport is None and not cfg:
-            results.append({"seller_id": sid, "shop_name": shop_name, "status": "skipped_unconfigured"})
+            results.append(
+                {
+                    "seller_id": sid,
+                    "shop_name": shop_name,
+                    "recipient_email": seller_email,
+                    "event": event,
+                    "subject": subject,
+                    "provider": "unconfigured",
+                    "status": "skipped_unconfigured",
+                }
+            )
             continue
 
         try:
@@ -323,12 +344,26 @@ def notify_sellers_of_order(
                 text_body=text_body,
                 html_body=html_body,
             )
-            results.append({"seller_id": sid, "shop_name": shop_name, "status": "sent"})
+            results.append(
+                {
+                    "seller_id": sid,
+                    "shop_name": shop_name,
+                    "recipient_email": seller_email,
+                    "event": event,
+                    "subject": subject,
+                    "provider": provider,
+                    "status": "sent",
+                }
+            )
         except Exception as exc:
             results.append(
                 {
                     "seller_id": sid,
                     "shop_name": shop_name,
+                    "recipient_email": seller_email,
+                    "event": event,
+                    "subject": subject,
+                    "provider": provider,
                     "status": "failed",
                     "error": str(exc),
                 }
@@ -396,4 +431,4 @@ def send_test_seller_email(
     )
     sender = transport or dispatch_email
     sender(cfg, to_email=seller_email, subject=subject, text_body=text_body, html_body=html_body)
-    return {"sent": True, "to": seller_email, "provider": cfg.get("provider", "custom")}
+    return {"sent": True, "to": seller_email, "provider": cfg.get("provider", "custom"), "subject": subject}
