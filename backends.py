@@ -13,12 +13,18 @@ or `TANVIR_FORCE_SQLITE=1` is set:
 from __future__ import annotations
 
 import base64
+import gzip
+import http.client
 import json
 import sqlite3
+import ssl
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -35,6 +41,19 @@ CART_TTL_SECONDS = 30 * 24 * 60 * 60
 
 _CLIENT_CACHE: dict[tuple[str, str], Any] = {}
 _INIT_FLAGS: set[str] = set()
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOL: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+_HTTP_SSL_CONTEXT = ssl.create_default_context()
+_HTTP_IDLE_TTL = 25.0
+_HTTP_MAX_PER_HOST = 8
+_UPLOAD_CACHE_LOCK = threading.Lock()
+_UPLOAD_IMAGE_CACHE: OrderedDict[tuple[str, str, str], tuple[bytes, str]] = OrderedDict()
+_UPLOAD_CACHE_MAX = 48
+_META_CACHE_LOCK = threading.Lock()
+_USER_CACHE: dict[tuple[str, int], tuple[dict[str, Any], float]] = {}
+_MONGO_CATS_CACHE: dict[str, tuple[list[dict[str, Any]], float]] = {}
+_MONGO_COUNTS_CACHE: dict[str, tuple[dict[str, int], float]] = {}
+_META_CACHE_TTL = 25.0
 
 
 class BackendError(Exception):
@@ -194,6 +213,50 @@ def _normalize_review_row(row: Any) -> dict[str, Any]:
     return d
 
 
+def _acquire_http_conn(scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    key = (scheme, host, port)
+    now = time.monotonic()
+    with _HTTP_POOL_LOCK:
+        bucket = _HTTP_POOL.get(key)
+        while bucket:
+            conn, ts = bucket.pop()
+            if (now - ts) <= _HTTP_IDLE_TTL and conn.sock is not None:
+                try:
+                    conn.timeout = timeout
+                    conn.sock.settimeout(timeout)
+                    return conn, True
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=timeout,
+            context=_HTTP_SSL_CONTEXT,
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return conn, False
+
+
+def _release_http_conn(scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    key = (scheme, host, port)
+    now = time.monotonic()
+    with _HTTP_POOL_LOCK:
+        bucket = _HTTP_POOL.setdefault(key, [])
+        if len(bucket) < _HTTP_MAX_PER_HOST:
+            bucket.append((conn, now))
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _default_http_transport(
     method: str,
     url: str,
@@ -201,12 +264,67 @@ def _default_http_transport(
     body_bytes: bytes | None,
     timeout: float,
 ) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body_bytes, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "https").lower()
+    host = parsed.hostname or ""
+    if scheme not in {"http", "https"} or not host:
+        req = urllib.request.Request(url, data=body_bytes, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), exc.read()
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    req_headers = dict(headers)
+    if parsed.port is not None and not any(k.lower() == "host" for k in req_headers):
+        req_headers["Host"] = f"{host}:{port}"
+    if not any(k.lower() == "accept-encoding" for k in req_headers):
+        req_headers["Accept-Encoding"] = "gzip, identity"
+    if not any(k.lower() == "connection" for k in req_headers):
+        req_headers["Connection"] = "keep-alive"
+
+    for attempt in range(2):
+        conn, reused = _acquire_http_conn(scheme, host, port, timeout)
+        try:
+            conn.request(method, target, body=body_bytes, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            encoding = str(resp.getheader("Content-Encoding") or "").lower()
+            if "gzip" in encoding and raw:
+                raw = gzip.decompress(raw)
+            status = int(resp.status)
+            conn_hdr = str(resp.getheader("Connection") or "").lower()
+            if resp.will_close or conn_hdr == "close":
+                conn.close()
+            else:
+                _release_http_conn(scheme, host, port, conn)
+            return status, raw
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and attempt == 0:
+                continue
+            raise urllib.error.URLError(exc) from exc
+        except http.client.HTTPException as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise urllib.error.URLError(exc) from exc
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+    raise urllib.error.URLError("HTTP keep-alive retry exhausted")
 
 
 # ---------------------------------------------------------------------------
@@ -312,9 +430,41 @@ class SupabaseUserOrderStore:
 
     # -- Users --
 
+    def _user_cache_scope(self) -> str:
+        return self.url if self._transport is _default_http_transport else f"mock:{id(self._transport)}"
+
+    def _get_cached_user(self, user_id: int) -> dict[str, Any] | None:
+        key = (self._user_cache_scope(), int(user_id))
+        now = time.monotonic()
+        with _META_CACHE_LOCK:
+            entry = _USER_CACHE.get(key)
+            if entry and (now - entry[1]) <= _META_CACHE_TTL:
+                return dict(entry[0])
+            if entry:
+                _USER_CACHE.pop(key, None)
+        return None
+
+    def _put_cached_user(self, user: dict[str, Any]) -> None:
+        key = (self._user_cache_scope(), int(user["id"]))
+        now = time.monotonic()
+        with _META_CACHE_LOCK:
+            _USER_CACHE[key] = (dict(user), now)
+
+    def _invalidate_cached_user(self, user_id: int) -> None:
+        key = (self._user_cache_scope(), int(user_id))
+        with _META_CACHE_LOCK:
+            _USER_CACHE.pop(key, None)
+
     def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        cached = self._get_cached_user(user_id)
+        if cached is not None:
+            return cached
         rows = self._request("GET", "users", f"select=*&{self._q_eq('id', int(user_id))}&limit=1")
-        return _normalize_user_row(rows[0]) if rows else None
+        if not rows:
+            return None
+        norm = _normalize_user_row(rows[0])
+        self._put_cached_user(norm)
+        return norm
 
     def get_user_by_email(self, email: str) -> dict[str, Any] | None:
         norm = email.strip().lower()
@@ -340,8 +490,21 @@ class SupabaseUserOrderStore:
         unique = sorted({int(uid) for uid in user_ids if uid is not None})
         if not unique:
             return {}
-        rows = self._request("GET", "users", f"select=*&{self._q_in('id', unique)}")
-        return {int(r["id"]): _normalize_user_row(r) for r in (rows or [])}
+        out: dict[int, dict[str, Any]] = {}
+        missing: list[int] = []
+        for uid in unique:
+            cached = self._get_cached_user(uid)
+            if cached is not None:
+                out[uid] = cached
+            else:
+                missing.append(uid)
+        if missing:
+            rows = self._request("GET", "users", f"select=*&{self._q_in('id', missing)}")
+            for r in rows or []:
+                norm = _normalize_user_row(r)
+                self._put_cached_user(norm)
+                out[int(norm["id"])] = norm
+        return out
 
     def create_user(self, data: dict[str, Any]) -> dict[str, Any]:
         email_val = str(data.get("email") or "").strip().lower() or None
@@ -368,7 +531,9 @@ class SupabaseUserOrderStore:
         )
         if not rows:
             raise BackendError(500, "Failed to create user in Supabase.")
-        return _normalize_user_row(rows[0])
+        norm = _normalize_user_row(rows[0])
+        self._put_cached_user(norm)
+        return norm
 
     def update_user(self, user_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
         if not fields:
@@ -380,7 +545,12 @@ class SupabaseUserOrderStore:
             payload=fields,
             prefer="return=representation",
         )
-        return _normalize_user_row(rows[0]) if rows else None
+        if not rows:
+            self._invalidate_cached_user(user_id)
+            return None
+        norm = _normalize_user_row(rows[0])
+        self._put_cached_user(norm)
+        return norm
 
     # -- Fallback Sessions --
 
@@ -1428,9 +1598,10 @@ class MongoCatalogStore:
         self._injected_db = database
         self._init_token = f"mongo:{db_name}"
 
-    def _db(self) -> Any:
+    def _db(self, *, ensure_ready: bool = True) -> Any:
         if self._injected_db is not None:
-            self._ensure_ready(self._injected_db)
+            if ensure_ready:
+                self._ensure_ready(self._injected_db)
             return self._injected_db
 
         cache_key = ("mongodb", f"{self.uri}|{self.db_name}")
@@ -1444,10 +1615,15 @@ class MongoCatalogStore:
                 self.uri,
                 serverSelectionTimeoutMS=5000,
                 connectTimeoutMS=5000,
+                socketTimeoutMS=10000,
+                maxPoolSize=16,
+                minPoolSize=1,
+                retryWrites=True,
             )
             db = client[self.db_name]
             _CLIENT_CACHE[cache_key] = db
-        self._ensure_ready(db)
+        if ensure_ready:
+            self._ensure_ready(db)
         return db
 
     def _ensure_ready(self, db: Any) -> None:
@@ -1456,7 +1632,14 @@ class MongoCatalogStore:
             return
         try:
             cats = db["categories"]
+            existing_slugs = {
+                str(r.get("slug") or "")
+                for r in cats.find({}, {"slug": 1})
+                if r.get("slug")
+            }
             for idx, cat in enumerate(SEED_CATEGORIES, start=1):
+                if cat["slug"] in existing_slugs:
+                    continue
                 cats.update_one(
                     {"slug": cat["slug"]},
                     {
@@ -1472,6 +1655,20 @@ class MongoCatalogStore:
                     },
                     upsert=True,
                 )
+
+            prods = db["products"]
+            imgs = db["product_images"]
+            for coll, specs in (
+                (cats, [("slug", {}), ("sort_order", {})]),
+                (prods, [("id", {}), ("code", {}), ("seller_id", {}), ([("is_active", 1), ("category_slug", 1)], {})]),
+                (imgs, [("filename", {})]),
+            ):
+                if hasattr(coll, "create_index"):
+                    for keys, opts in specs:
+                        try:
+                            coll.create_index(keys, **opts)
+                        except Exception:
+                            pass
             _INIT_FLAGS.add(token)
         except Exception as exc:
             raise BackendError(502, f"MongoDB initialization failed: {exc}") from exc
@@ -1495,27 +1692,50 @@ class MongoCatalogStore:
         doc = counters.find_one({"_id": "product_id"})
         return int(doc["seq"])
 
+    def _meta_scope(self) -> str:
+        return f"mock:{id(self._injected_db)}" if self._injected_db is not None else f"{self.uri}|{self.db_name}"
+
+    def _invalidate_counts_cache(self) -> None:
+        scope = self._meta_scope()
+        with _META_CACHE_LOCK:
+            _MONGO_COUNTS_CACHE.pop(scope, None)
+
     def list_categories(self) -> list[dict[str, Any]]:
+        scope = self._meta_scope()
+        now = time.monotonic()
+        with _META_CACHE_LOCK:
+            cached = _MONGO_CATS_CACHE.get(scope)
+            if cached and (now - cached[1]) <= _META_CACHE_TTL:
+                return [dict(r) for r in cached[0]]
         db = self._db()
         rows = [_normalize_category_row(r) for r in db["categories"].find({})]
         rows.sort(key=lambda r: (int(r.get("sort_order") or 0), int(r.get("id") or 0)))
+        with _META_CACHE_LOCK:
+            _MONGO_CATS_CACHE[scope] = ([dict(r) for r in rows], now)
         return rows
 
     def category_exists(self, slug: str) -> bool:
-        db = self._db()
-        return db["categories"].find_one({"slug": slug}) is not None
+        return any(r["slug"] == slug for r in self.list_categories())
 
     def count_active_products(self) -> int:
         db = self._db()
         return sum(1 for _ in db["products"].find({"is_active": 1}, {"id": 1}))
 
     def count_products_by_category(self) -> dict[str, int]:
+        scope = self._meta_scope()
+        now = time.monotonic()
+        with _META_CACHE_LOCK:
+            cached = _MONGO_COUNTS_CACHE.get(scope)
+            if cached and (now - cached[1]) <= _META_CACHE_TTL:
+                return dict(cached[0])
         db = self._db()
         counts: dict[str, int] = {}
         for doc in db["products"].find({"is_active": 1}, {"category_slug": 1}):
             slug = str(doc.get("category_slug") or "")
             if slug:
                 counts[slug] = counts.get(slug, 0) + 1
+        with _META_CACHE_LOCK:
+            _MONGO_COUNTS_CACHE[scope] = (dict(counts), now)
         return counts
 
     def product_code_exists(self, code: str) -> bool:
@@ -1564,6 +1784,7 @@ class MongoCatalogStore:
         pid = self._next_product_id(db)
         doc = _normalize_product_row({**data, "id": pid, "code": data.get("code") or f"TD-{pid:05d}"})
         db["products"].insert_one(dict(doc))
+        self._invalidate_counts_cache()
         return doc
 
     def update_product(self, product_id: int, seller_id: int | None, fields: dict[str, Any]) -> dict[str, Any] | None:
@@ -1576,13 +1797,17 @@ class MongoCatalogStore:
             return None
         if fields:
             db["products"].update_one(query, {"$set": dict(fields)})
+        self._invalidate_counts_cache()
         updated = db["products"].find_one(query)
         return _normalize_product_row(updated) if updated else None
 
     def delete_product(self, product_id: int, seller_id: int) -> bool:
         db = self._db()
         res = db["products"].delete_one({"id": int(product_id), "seller_id": int(seller_id)})
-        return int(getattr(res, "deleted_count", 0)) > 0
+        deleted = int(getattr(res, "deleted_count", 0)) > 0
+        if deleted:
+            self._invalidate_counts_cache()
+        return deleted
 
     def update_product_review_stats(
         self, product_id: int, rating: float, rating_count: int, review_count: int
@@ -1617,9 +1842,24 @@ class MongoCatalogStore:
             },
             upsert=True,
         )
+        if self._injected_db is None:
+            cache_key = (self.uri, self.db_name, filename)
+            with _UPLOAD_CACHE_LOCK:
+                _UPLOAD_IMAGE_CACHE[cache_key] = (raw_bytes, content_type)
+                _UPLOAD_IMAGE_CACHE.move_to_end(cache_key)
+                while len(_UPLOAD_IMAGE_CACHE) > _UPLOAD_CACHE_MAX:
+                    _UPLOAD_IMAGE_CACHE.popitem(last=False)
 
     def get_uploaded_image(self, filename: str) -> tuple[bytes, str] | None:
-        db = self._db()
+        cache_key = (self.uri, self.db_name, filename)
+        if self._injected_db is None:
+            with _UPLOAD_CACHE_LOCK:
+                cached = _UPLOAD_IMAGE_CACHE.get(cache_key)
+                if cached is not None:
+                    _UPLOAD_IMAGE_CACHE.move_to_end(cache_key)
+                    return cached
+
+        db = self._db(ensure_ready=False)
         doc = db["product_images"].find_one({"filename": filename})
         if not doc or not doc.get("data_b64"):
             return None
@@ -1628,7 +1868,14 @@ class MongoCatalogStore:
         except ValueError:
             return None
         ctype = str(doc.get("content_type") or "application/octet-stream")
-        return raw, ctype
+        result = (raw, ctype)
+        if self._injected_db is None:
+            with _UPLOAD_CACHE_LOCK:
+                _UPLOAD_IMAGE_CACHE[cache_key] = result
+                _UPLOAD_IMAGE_CACHE.move_to_end(cache_key)
+                while len(_UPLOAD_IMAGE_CACHE) > _UPLOAD_CACHE_MAX:
+                    _UPLOAD_IMAGE_CACHE.popitem(last=False)
+        return result
 
 
 class SqliteCatalogStore:

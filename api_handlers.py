@@ -12,9 +12,11 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs
 
 from auth import (
@@ -38,9 +40,11 @@ from backends import (
     MarketplaceStore,
 )
 from db import BASE_DIR, IS_VERCEL, db_session
-from env_loader import get_email_config, storage_status
+from env_loader import get_email_config, sqlite_fallback_needed, storage_status
 from mailer import notify_sellers_of_order, send_test_seller_email
 from qr import build_upi_uri, qr_svg_data_uri
+
+_API_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
@@ -550,6 +554,120 @@ def _serialize_product(
     }
 
 
+def _can_parallelize(store: MarketplaceStore) -> bool:
+    return (
+        store.users_orders.backend_name != "sqlite"
+        and store.catalog.backend_name != "sqlite"
+        and store.state.backend_name != "sqlite"
+    )
+
+
+def _run_parallel(store: MarketplaceStore, *fns: Callable[[], Any]) -> tuple[Any, ...]:
+    """Run independent store queries concurrently when cloud adapters handle all domains."""
+    if len(fns) <= 1 or not _can_parallelize(store):
+        return tuple(fn() for fn in fns)
+    futures = [_API_EXECUTOR.submit(fn) for fn in fns]
+    return tuple(f.result() for f in futures)
+
+
+@contextmanager
+def _optional_db_session(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection | None]:
+    """Open SQLite only when at least one domain falls back to SQLite."""
+    if not sqlite_fallback_needed():
+        yield None
+        return
+    with db_session(db_path) as conn:
+        yield conn
+
+
+def _empty_cart_summary() -> dict[str, Any]:
+    return {
+        "items": [],
+        "item_count": 0,
+        "subtotal": 0,
+        "selling_total": 0,
+        "product_discount": 0,
+        "return_type_discount": 0,
+        "coupon_code": "",
+        "coupon_discount": 0,
+        "coupon_message": "",
+        "upi_discount": 0,
+        "delivery_fee": 0,
+        "packaging_fee": 0.0,
+        "delivery_pincode": "",
+        "delivery_zone": "",
+        "resell_margin_total": 0,
+        "total_payable": 0,
+        "customer_collect_total": 0,
+        "total_savings": 0,
+        "upi_payment": None,
+        "upi_payments": [],
+        "available_coupons": [],
+    }
+
+
+def _parse_product_filters(q1: Callable[[str, str], str]) -> dict[str, Any]:
+    filters: dict[str, Any] = {
+        "q": q1("q"),
+        "sort": q1("sort", "relevance"),
+        "page": _require_int(q1("page", "1"), "page", minimum=1),
+        "limit": _require_int(q1("limit", "24"), "limit", minimum=1, maximum=60),
+    }
+    cat = q1("category")
+    if cat and cat != "all":
+        filters["category"] = cat
+    subcat = q1("subcategory")
+    if subcat:
+        filters["subcategory"] = subcat
+    seller_id_str = q1("seller_id")
+    if seller_id_str:
+        filters["seller_id"] = _require_int(seller_id_str, "seller_id", minimum=1)
+    min_price_str = q1("min_price")
+    if min_price_str:
+        filters["min_price"] = _require_int(min_price_str, "min_price", minimum=0)
+    max_price_str = q1("max_price")
+    if max_price_str:
+        filters["max_price"] = _require_int(max_price_str, "max_price", minimum=0)
+    min_rating_str = q1("min_rating")
+    if min_rating_str:
+        try:
+            filters["min_rating"] = float(min_rating_str)
+        except ValueError as exc:
+            raise ApiError(400, "Invalid min_rating.") from exc
+    min_discount_str = q1("min_discount")
+    if min_discount_str:
+        filters["min_discount"] = _require_int(min_discount_str, "min_discount", minimum=0, maximum=95)
+    if q1("m_trusted") in ("1", "true", "yes"):
+        filters["m_trusted"] = True
+    if q1("free_delivery") in ("1", "true", "yes"):
+        filters["free_delivery"] = True
+    if q1("cod") in ("1", "true", "yes"):
+        filters["cod"] = True
+    return filters
+
+
+def _get_categories_payload(store: MarketplaceStore) -> list[dict[str, Any]]:
+    rows, counts = _run_parallel(
+        store,
+        store.catalog.list_categories,
+        store.catalog.count_products_by_category,
+    )
+    cats = []
+    for r in rows:
+        cats.append(
+            {
+                "id": int(r["id"]),
+                "slug": r["slug"],
+                "name": r["name"],
+                "tagline": r["tagline"],
+                "subcategories": _json_loads(r["subcategories_json"], []),
+                "image": r["image"],
+                "product_count": int(counts.get(r["slug"], 0)),
+            }
+        )
+    return cats
+
+
 def _build_cart_summary(
     store: MarketplaceStore,
     owner_key: str,
@@ -558,7 +676,22 @@ def _build_cart_summary(
     payment_method: str = "COD",
 ) -> dict[str, Any]:
     raw_items = sorted(store.state.get_cart_items(owner_key), key=lambda x: -int(x["id"]))
-    prods_by_id = store.catalog.get_products_by_ids([int(it["product_id"]) for it in raw_items])
+    if not raw_items:
+        return _empty_cart_summary()
+
+    resolved_pin = str(pincode or "").strip()
+    need_addr_lookup = not PINCODE_RE.match(resolved_pin)
+    prod_ids = [int(it["product_id"]) for it in raw_items]
+    if need_addr_lookup:
+        prods_by_id, saved_addrs = _run_parallel(
+            store,
+            lambda: store.catalog.get_products_by_ids(prod_ids),
+            lambda: store.users_orders.list_addresses(owner_key),
+        )
+        resolved_pin = str((saved_addrs[0].get("pincode") if saved_addrs else "") or "").strip()
+    else:
+        prods_by_id = store.catalog.get_products_by_ids(prod_ids)
+
     sellers_by_id = store.users_orders.get_users_by_ids(
         [int(p["seller_id"]) for p in prods_by_id.values()]
     )
@@ -627,11 +760,6 @@ def _build_cart_summary(
         )
 
     after_return_total = max(0, selling_total - return_type_discount)
-    resolved_pin = str(pincode or "").strip()
-    if not PINCODE_RE.match(resolved_pin):
-        saved_addrs = store.users_orders.list_addresses(owner_key)
-        resolved_pin = str((saved_addrs[0].get("pincode") if saved_addrs else "") or "").strip()
-
     if after_return_total > 0 and PINCODE_RE.match(resolved_pin):
         delivery_fee, delivery_zone = _compute_pincode_delivery_fee(resolved_pin)
     else:
@@ -762,10 +890,20 @@ def _sync_cart_cookie(
     return cart_summary
 
 
-def _owner_sets(store: MarketplaceStore, owner_key: str) -> tuple[set[int], set[int]]:
-    wishlist_ids = set(store.users_orders.list_wishlist_ids(owner_key))
-    followed_sellers = store.users_orders.list_followed_seller_ids(owner_key)
-    return wishlist_ids, followed_sellers
+def _owner_sets(
+    store: MarketplaceStore,
+    owner_key: str,
+    *,
+    fresh_guest: bool = False,
+) -> tuple[set[int], set[int]]:
+    if fresh_guest:
+        return set(), set()
+    wishlist_raw, followed_sellers = _run_parallel(
+        store,
+        lambda: store.users_orders.list_wishlist_ids(owner_key),
+        lambda: store.users_orders.list_followed_seller_ids(owner_key),
+    )
+    return set(wishlist_raw), followed_sellers
 
 
 def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
@@ -927,7 +1065,7 @@ def handle_api_request(
         vals = query.get(name)
         return vals[0].strip() if vals else default
 
-    with db_session(db_path) as conn:
+    with _optional_db_session(db_path) as conn:
         try:
             store = MarketplaceStore.from_conn(conn)
             return _dispatch_api_request(conn, store, method, path, q1, cookie_header, payload)
@@ -936,7 +1074,7 @@ def handle_api_request(
 
 
 def _dispatch_api_request(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
     store: MarketplaceStore,
     method: str,
     path: str,
@@ -947,20 +1085,40 @@ def _dispatch_api_request(
     cookies_out: list[tuple[str, str]] = []
     if True:
         user, owner_key, fresh_guest = resolve_identity(conn, cookie_header, store=store)
+        fresh_guest_created = fresh_guest is not None
         if fresh_guest:
             cookies_out.append((GUEST_COOKIE, fresh_guest))
-        cart_id_aliases = _hydrate_cart_from_cookie(store, conn, owner_key, cookie_header)
+        cart_id_aliases = (
+            {}
+            if fresh_guest_created or conn is None
+            else _hydrate_cart_from_cookie(store, conn, owner_key, cookie_header)
+        )
 
         # ------------------------------------------------------------------
-        # Health & Identity
+        # Health, Identity & Unified Storefront Bootstrap
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/health":
             prod_count = store.catalog.count_active_products()
             return 200, {"ok": True, "active_products": prod_count, "storage": storage_status()}, cookies_out
 
         if method == "GET" and path == "/api/me":
-            cart = _build_cart_summary(store, owner_key)
-            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
+            if fresh_guest_created:
+                return (
+                    200,
+                    {
+                        "user": None,
+                        "cart_count": 0,
+                        "wishlist_count": 0,
+                        "wishlist_ids": [],
+                        "followed_seller_ids": [],
+                    },
+                    cookies_out,
+                )
+            cart, (wishlist_ids, followed_sellers) = _run_parallel(
+                store,
+                lambda: _build_cart_summary(store, owner_key),
+                lambda: _owner_sets(store, owner_key),
+            )
             return (
                 200,
                 {
@@ -969,6 +1127,45 @@ def _dispatch_api_request(
                     "wishlist_count": len(wishlist_ids),
                     "wishlist_ids": sorted(wishlist_ids),
                     "followed_seller_ids": sorted(followed_sellers),
+                },
+                cookies_out,
+            )
+
+        if method == "GET" and path == "/api/storefront":
+            filters = _parse_product_filters(q1)
+            if fresh_guest_created:
+                categories, (rows, total) = _run_parallel(
+                    store,
+                    lambda: _get_categories_payload(store),
+                    lambda: store.query_products(filters),
+                )
+                cart = _empty_cart_summary()
+                wishlist_ids: set[int] = set()
+                followed_sellers: set[int] = set()
+            else:
+                categories, (rows, total), cart, (wishlist_ids, followed_sellers) = _run_parallel(
+                    store,
+                    lambda: _get_categories_payload(store),
+                    lambda: store.query_products(filters),
+                    lambda: _build_cart_summary(store, owner_key),
+                    lambda: _owner_sets(store, owner_key),
+                )
+            products = [
+                _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
+                for r in rows
+            ]
+            return (
+                200,
+                {
+                    "user": user,
+                    "wishlist_ids": sorted(wishlist_ids),
+                    "followed_seller_ids": sorted(followed_sellers),
+                    "categories": categories,
+                    "cart": cart,
+                    "products": products,
+                    "total": int(total),
+                    "page": filters["page"],
+                    "limit": filters["limit"],
                 },
                 cookies_out,
             )
@@ -1070,63 +1267,15 @@ def _dispatch_api_request(
         # Categories & Catalog
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/categories":
-            rows = store.catalog.list_categories()
-            counts = store.catalog.count_products_by_category()
-            cats = []
-            for r in rows:
-                cats.append(
-                    {
-                        "id": int(r["id"]),
-                        "slug": r["slug"],
-                        "name": r["name"],
-                        "tagline": r["tagline"],
-                        "subcategories": _json_loads(r["subcategories_json"], []),
-                        "image": r["image"],
-                        "product_count": int(counts.get(r["slug"], 0)),
-                    }
-                )
-            return 200, {"categories": cats}, cookies_out
+            return 200, {"categories": _get_categories_payload(store)}, cookies_out
 
         if method == "GET" and path == "/api/products":
-            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
-            filters: dict[str, Any] = {
-                "q": q1("q"),
-                "sort": q1("sort", "relevance"),
-                "page": _require_int(q1("page", "1"), "page", minimum=1),
-                "limit": _require_int(q1("limit", "24"), "limit", minimum=1, maximum=60),
-            }
-            cat = q1("category")
-            if cat and cat != "all":
-                filters["category"] = cat
-            subcat = q1("subcategory")
-            if subcat:
-                filters["subcategory"] = subcat
-            seller_id_str = q1("seller_id")
-            if seller_id_str:
-                filters["seller_id"] = _require_int(seller_id_str, "seller_id", minimum=1)
-            min_price_str = q1("min_price")
-            if min_price_str:
-                filters["min_price"] = _require_int(min_price_str, "min_price", minimum=0)
-            max_price_str = q1("max_price")
-            if max_price_str:
-                filters["max_price"] = _require_int(max_price_str, "max_price", minimum=0)
-            min_rating_str = q1("min_rating")
-            if min_rating_str:
-                try:
-                    filters["min_rating"] = float(min_rating_str)
-                except ValueError as exc:
-                    raise ApiError(400, "Invalid min_rating.") from exc
-            min_discount_str = q1("min_discount")
-            if min_discount_str:
-                filters["min_discount"] = _require_int(min_discount_str, "min_discount", minimum=0, maximum=95)
-            if q1("m_trusted") in ("1", "true", "yes"):
-                filters["m_trusted"] = True
-            if q1("free_delivery") in ("1", "true", "yes"):
-                filters["free_delivery"] = True
-            if q1("cod") in ("1", "true", "yes"):
-                filters["cod"] = True
-
-            rows, total = store.query_products(filters)
+            filters = _parse_product_filters(q1)
+            (wishlist_ids, followed_sellers), (rows, total) = _run_parallel(
+                store,
+                lambda: _owner_sets(store, owner_key, fresh_guest=fresh_guest_created),
+                lambda: store.query_products(filters),
+            )
             products = [
                 _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
                 for r in rows
@@ -1148,12 +1297,16 @@ def _dispatch_api_request(
             prod_raw = store.catalog.get_product(pid)
             if not prod_raw:
                 raise ApiError(404, "Product not found.")
-            row = store.hydrate_product(prod_raw)
 
-            wishlist_ids, followed_sellers = _owner_sets(store, owner_key)
+            row, (wishlist_ids, followed_sellers), rev_rows, (rel_candidates, _) = _run_parallel(
+                store,
+                lambda: store.hydrate_product(prod_raw),
+                lambda: _owner_sets(store, owner_key, fresh_guest=fresh_guest_created),
+                lambda: store.users_orders.list_reviews(pid),
+                lambda: store.query_products({"category": prod_raw["category_slug"], "sort": "rating", "limit": 6}),
+            )
             product = _serialize_product(row, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
 
-            rev_rows = store.users_orders.list_reviews(pid)
             reviews = [
                 {
                     "id": int(rv["id"]),
@@ -1172,9 +1325,6 @@ def _dispatch_api_request(
             for rv in rev_rows:
                 breakdown[str(int(rv["rating"]))] += 1
 
-            rel_candidates, _ = store.query_products(
-                {"category": row["category_slug"], "sort": "rating", "limit": 6}
-            )
             related = [
                 _serialize_product(r, wishlist_ids=wishlist_ids, followed_sellers=followed_sellers)
                 for r in rel_candidates
@@ -1699,13 +1849,17 @@ def _dispatch_api_request(
                     "shop_followers": user["shop_followers"],
                     "upi_id": user.get("upi_id", ""),
                 }
-                prod_rows = store.catalog.list_seller_products(user["id"])
+                prod_rows, order_rows, categories = _run_parallel(
+                    store,
+                    lambda: store.catalog.list_seller_products(user["id"]),
+                    lambda: store.users_orders.list_supplier_order_rows(user["id"]),
+                    lambda: _get_categories_payload(store),
+                )
                 products = [
                     _serialize_product(store.hydrate_product(r, {user["id"]: seller_dict}))
                     for r in prod_rows
                 ]
 
-                order_rows = store.users_orders.list_supplier_order_rows(user["id"])
                 seller_orders = [_serialize_supplier_order_row(r) for r in order_rows]
 
                 non_cancelled = [it for it in seller_orders if it["item_status"] != "Cancelled"]
@@ -1760,6 +1914,7 @@ def _dispatch_api_request(
                             "provider": email_cfg.get("provider", "unconfigured"),
                             "recipient_email": user.get("email") or "",
                         },
+                        "categories": categories,
                         "upi_preview_qr": upi_preview_qr,
                         "products": products,
                         "orders": seller_orders,

@@ -142,22 +142,36 @@
   // ---------------------------------------------------------------------------
   async function bootstrap() {
     try {
-      // Ensure a single tanvir_guest cookie is issued before parallel reads on fresh sessions.
-      const me = await api("/api/me");
-      const [cats, cart] = await Promise.all([
-        api("/api/categories"),
-        api("/api/cart"),
-      ]);
-      state.user = me.user;
-      state.wishlistIds = new Set(me.wishlist_ids || []);
-      state.followedSellerIds = new Set(me.followed_seller_ids || []);
-      state.categories = cats.categories || [];
-      state.cart = cart;
+      const rawHash = window.location.hash || "#home";
+      let initialCat = "all";
+      if (rawHash.startsWith("#category/")) {
+        initialCat = rawHash.split("/")[1] || "all";
+        state.filters.category = initialCat;
+        state.filters.subcategory = "";
+        state.filters.seller_id = "";
+        state.filters.seller_name = "";
+      }
+
+      const qs = buildProductQueryString();
+      const boot = await api(qs ? `/api/storefront?${qs}` : "/api/storefront");
+
+      state.user = boot.user;
+      state.wishlistIds = new Set(boot.wishlist_ids || []);
+      state.followedSellerIds = new Set(boot.followed_seller_ids || []);
+      state.categories = boot.categories || [];
+      state.cart = boot.cart;
+      state.products = boot.products || [];
+      state.totalProducts = boot.total || 0;
 
       updateHeaderBadges();
       renderCategoryControls();
-      await loadProducts();
-      await handleRoute();
+      renderCatalog();
+
+      if (rawHash.startsWith("#product/") || rawHash === "#wishlist" || rawHash === "#orders") {
+        await handleRoute();
+      } else {
+        showView("viewHome");
+      }
     } catch (err) {
       $("resultCountLabel").textContent = "Failed to load catalog";
       $("productGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><h3>Unable to load products</h3><p class="muted-text">${esc(err.message)}</p></div>`;
@@ -250,6 +264,10 @@
   }
 
   async function loadProducts() {
+    const label = $("resultCountLabel");
+    if (label && state.products.length === 0) {
+      label.textContent = "Loading products...";
+    }
     const qs = buildProductQueryString();
     const data = await api(`/api/products?${qs}`);
     state.products = data.products || [];

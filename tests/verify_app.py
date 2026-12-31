@@ -1157,6 +1157,9 @@ class ExternalServiceAdaptersTests(unittest.TestCase):
 
         backends._CLIENT_CACHE.clear()
         backends._INIT_FLAGS.clear()
+        backends._USER_CACHE.clear()
+        backends._MONGO_CATS_CACHE.clear()
+        backends._MONGO_COUNTS_CACHE.clear()
 
         sb = _FakeSupabaseRest()
         mongo_db = _FakeMongoDB()
@@ -1700,6 +1703,192 @@ class SellerOrderEmailTests(unittest.TestCase):
                 )
             self.assertEqual(len(resend_reqs), 1)
             self.assertEqual(resend_reqs[0]["to"], ["beta@shop.com"])
+
+
+class PerformanceOptimizationTests(unittest.TestCase):
+    def test_11_storefront_bootstrap_gzip_cache_and_http_keepalive(self) -> None:
+        import gzip
+        import http.server
+        from http.server import BaseHTTPRequestHandler
+        import backends
+        from env_loader import sqlite_fallback_needed
+        from server import create_server
+
+        with (
+            patch.dict(os.environ, {"TANVIR_FORCE_SQLITE": "1"}, clear=False),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            tmp_db = Path(td) / "perf.db"
+            srv = create_server(host="127.0.0.1", port=0, db_path=tmp_db)
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Unified GET /api/storefront returns user, categories, cart, and products in one roundtrip
+                client = HttpClient(base_url)
+                st, sup_reg = client.request(
+                    "POST",
+                    "/api/auth/register",
+                    {
+                        "name": "Perf Seller",
+                        "email": "perfseller@example.com",
+                        "password": "Password123",
+                        "role": "supplier",
+                        "shop_name": "Perf Studio",
+                    },
+                )
+                self.assertEqual(st, 201)
+                svg_b64 = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>').decode()
+                st, up = client.request(
+                    "POST",
+                    "/api/supplier/upload",
+                    {"filename": "perf.svg", "data_url": f"data:image/svg+xml;base64,{svg_b64}"},
+                )
+                self.assertEqual(st, 201)
+                uploaded_path = Path(__file__).resolve().parent.parent / up["url"].lstrip("/")
+                try:
+                    st, prod = client.request(
+                        "POST",
+                        "/api/supplier/products",
+                        {
+                            "title": "Perf Kurti",
+                            "category_slug": "women-ethnic",
+                            "subcategory": "Kurtis",
+                            "description": "Fast loading kurti.",
+                            "price": 499,
+                            "mrp": 999,
+                            "stock": 20,
+                            "images": [up["url"]],
+                        },
+                    )
+                    self.assertEqual(st, 201)
+                    pid = prod["product"]["id"]
+
+                    # Uploaded asset returns long-lived immutable cache header
+                    with urllib.request.urlopen(f"{base_url}{up['url']}", timeout=5) as img_resp:
+                        self.assertEqual(img_resp.status, 200)
+                        self.assertIn("immutable", img_resp.headers.get("Cache-Control", ""))
+
+                    # Anonymous fresh guest hits GET /api/storefront with Accept-Encoding: gzip
+                    req = urllib.request.Request(
+                        f"{base_url}/api/storefront?category=women-ethnic",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        raw = resp.read()
+                        if "gzip" in (resp.headers.get("Content-Encoding") or "").lower():
+                            raw = gzip.decompress(raw)
+                        boot = json.loads(raw.decode("utf-8"))
+                        self.assertIsNone(boot["user"])
+                        self.assertEqual(len(boot["categories"]), 4)
+                        self.assertEqual(boot["cart"]["item_count"], 0)
+                        self.assertEqual(len(boot["products"]), 1)
+                        self.assertEqual(boot["products"][0]["id"], pid)
+
+                    # Storefront HTML preloads hero banner and app.js bootstraps via /api/storefront
+                    with urllib.request.urlopen(f"{base_url}/", timeout=5) as idx_resp:
+                        idx_html = idx_resp.read().decode("utf-8")
+                        self.assertIn('rel="preload" as="image" href="/static/images/hero-banner.jpg"', idx_html)
+                    with urllib.request.urlopen(f"{base_url}/static/js/app.js", timeout=5) as js_resp:
+                        app_js = js_resp.read().decode("utf-8")
+                        self.assertIn("/api/storefront", app_js)
+                finally:
+                    uploaded_path.unlink(missing_ok=True)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 2. Fresh guest fast-path skips wishlist, follow, and cart queries completely on cloud backend
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TANVIR_FORCE_SQLITE": "0",
+                    "SUPABASE_URL": "https://fast.supabase.co",
+                    "SUPABASE_SERVICE_ROLE_KEY": "sb_secret_fast",
+                    "MONGODB_URI": "mongodb://localhost:27017",
+                    "UPSTASH_REDIS_REST_URL": "https://fast.upstash.io",
+                    "UPSTASH_REDIS_REST_TOKEN": "tok",
+                },
+                clear=False,
+            ),
+        ):
+            self.assertFalse(sqlite_fallback_needed())
+
+            backends._CLIENT_CACHE.clear()
+            backends._INIT_FLAGS.clear()
+            backends._USER_CACHE.clear()
+            backends._MONGO_CATS_CACHE.clear()
+            backends._MONGO_COUNTS_CACHE.clear()
+
+            sb = _FakeSupabaseRest()
+            upstash = _FakeUpstashRedis()
+            mongo_db = _FakeMongoDB()
+            sb_store = backends.SupabaseUserOrderStore("https://fast.supabase.co", "sb_secret_fast", transport=sb.handle)
+            mongo_store = backends.MongoCatalogStore("mongodb://localhost:27017", "tanvir_dresses", database=mongo_db)
+            redis_store = backends.RedisStateStore(
+                {"mode": "upstash", "url": "https://fast.upstash.io", "token": "tok"},
+                transport=upstash.handle,
+            )
+            with (
+                patch.object(backends, "SupabaseUserOrderStore", return_value=sb_store),
+                patch.object(backends, "MongoCatalogStore", return_value=mongo_store),
+                patch.object(backends, "RedisStateStore", return_value=redis_store),
+            ):
+                upstash.calls.clear()
+                st, boot, ck = api_handlers.handle_api_request("GET", "/api/storefront", "", None, None)
+                self.assertEqual(st, 200)
+                self.assertEqual(len(boot["categories"]), 4)
+                # Fresh guest without cookies triggers 0 Redis cart/session calls and 0 Supabase queries!
+                self.assertEqual(len(upstash.calls), 0)
+                self.assertEqual(len(sb.recorded_headers), 0)
+                self.assertTrue(any(k == "tanvir_guest" for k, _ in ck))
+
+        # 3. Verify _default_http_transport reuses HTTP keep-alive connections & decodes gzip
+        accepted_sockets = 0
+        handled_requests = 0
+
+        class _KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                nonlocal handled_requests
+                handled_requests += 1
+                payload = gzip.compress(json.dumps({"ok": True, "n": handled_requests}).encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        # Verify HTTP keep-alive socket reuse against local HTTP/1.1 test server
+        import http.server
+
+        class _KeepAliveServer(http.server.ThreadingHTTPServer):
+            def get_request(self):
+                nonlocal accepted_sockets
+                accepted_sockets += 1
+                return super().get_request()
+
+        ka_srv = _KeepAliveServer(("127.0.0.1", 0), _KeepAliveHandler)
+        ka_th = threading.Thread(target=ka_srv.serve_forever, daemon=True)
+        ka_th.start()
+        try:
+            url = f"http://127.0.0.1:{ka_srv.server_port}/ping"
+            for idx in range(1, 4):
+                st, raw = backends._default_http_transport("GET", url, {"Accept": "application/json"}, None, 3.0)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw.decode("utf-8"))["n"], idx)
+            self.assertEqual(handled_requests, 3)
+            self.assertEqual(accepted_sockets, 1)
+        finally:
+            ka_srv.shutdown()
+            ka_srv.server_close()
 
 
 if __name__ == "__main__":

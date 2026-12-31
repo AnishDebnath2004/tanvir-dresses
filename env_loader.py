@@ -168,6 +168,11 @@ def email_configured() -> bool:
     return bool(get_email_config())
 
 
+def sqlite_fallback_needed() -> bool:
+    """Return True when any storage domain falls back to local SQLite."""
+    return not (supabase_configured() and mongodb_configured() and redis_configured())
+
+
 def storage_status() -> dict[str, Any]:
     """Return non-secret backend status summary for health diagnostics."""
     redis_cfg = get_redis_config()

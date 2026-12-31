@@ -16,6 +16,13 @@
       "dest": "/api/index.py?__path=/api/$1"
     },
     {
+      "src": "/static/images/(.*)",
+      "headers": {
+        "Cache-Control": "public, max-age=31536000, immutable"
+      },
+      "continue": true
+    },
+    {
       "src": "/static/uploads/(.*)",
       "dest": "/api/index.py?__path=/static/uploads/$1"
     },

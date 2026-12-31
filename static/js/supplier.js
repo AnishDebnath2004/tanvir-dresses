@@ -163,13 +163,30 @@
 
   async function bootstrap() {
     try {
-      const [me, cats] = await Promise.all([api("/api/me"), api("/api/categories")]);
+      // When refreshing an authenticated seller workspace, /api/supplier/dashboard
+      // already returns both seller profile and categories in a single roundtrip.
+      if (state.user && state.user.role === "supplier" && state.dashboard) {
+        state.dashboard = await api("/api/supplier/dashboard");
+        state.user = state.dashboard.seller || state.user;
+        if (Array.isArray(state.dashboard.categories) && state.dashboard.categories.length) {
+          state.categories = state.dashboard.categories;
+        }
+        renderWorkspace();
+        return;
+      }
+
+      const me = await api("/api/me");
       state.user = me.user;
-      state.categories = cats.categories || [];
 
       if (state.user && state.user.role === "supplier") {
         const hadDashboard = Boolean(state.dashboard);
         state.dashboard = await api("/api/supplier/dashboard");
+        if (Array.isArray(state.dashboard.categories) && state.dashboard.categories.length) {
+          state.categories = state.dashboard.categories;
+        } else {
+          const cats = await api("/api/categories");
+          state.categories = cats.categories || [];
+        }
         if (!hadDashboard && state.dashboard?.stats?.low_stock_threshold != null) {
           state.lowStockThreshold = Number(state.dashboard.stats.low_stock_threshold);
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import mimetypes
 import os
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from api_handlers import UPLOAD_DIR, ApiError, handle_api_request
 from db import BASE_DIR, DEFAULT_DB_PATH, IS_VERCEL
+from env_loader import sqlite_fallback_needed
 from placeholders import render_placeholder_svg
 from seed_data import seed_database
 
@@ -68,6 +70,17 @@ class TanvirDressesHandlerMixin:
         if os.environ.get("VERBOSE_HTTP") == "1":
             super().log_message(format, *args)
 
+    def _maybe_gzip(self, raw: bytes, content_type: str) -> tuple[bytes, bool]:
+        if len(raw) < 512:
+            return raw, False
+        accept = str(self.headers.get("Accept-Encoding") or "").lower()
+        if "gzip" not in accept:
+            return raw, False
+        ctype = content_type.lower()
+        if not any(t in ctype for t in ("json", "text/", "javascript", "svg", "xml")):
+            return raw, False
+        return gzip.compress(raw, compresslevel=5), True
+
     def _send_json(
         self,
         status: int,
@@ -75,9 +88,13 @@ class TanvirDressesHandlerMixin:
         cookies: list[tuple[str, str]] | None = None,
     ) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        body, is_gz = self._maybe_gzip(raw, "application/json; charset=utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
+        if is_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         for name, val in cookies or []:
             jar = SimpleCookie()
@@ -93,20 +110,30 @@ class TanvirDressesHandlerMixin:
                 jar[name]["max-age"] = 60 * 60 * 24 * 14
             self.send_header("Set-Cookie", jar[name].OutputString())
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
 
-    def _send_file(self, file_path: Path) -> None:
+    def _send_file(self, file_path: Path, *, cache_control: str | None = None) -> None:
         if not file_path.exists() or not file_path.is_file():
             self._send_json(404, {"error": "File not found."})
             return
         data = file_path.read_bytes()
         ctype, _ = mimetypes.guess_type(str(file_path))
+        content_type = ctype or "application/octet-stream"
+        body, is_gz = self._maybe_gzip(data, content_type)
+        default_cc = (
+            "no-cache"
+            if file_path.suffix in (".html", ".js", ".css")
+            else "public, max-age=604800, stale-while-revalidate=86400"
+        )
         self.send_response(200)
-        self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache" if file_path.suffix in (".html", ".js", ".css") else "public, max-age=3600")
+        self.send_header("Content-Type", content_type)
+        if is_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control or default_cc)
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def _read_json_body(self) -> dict[str, Any]:
         length_str = self.headers.get("Content-Length") or "0"
@@ -131,7 +158,7 @@ class TanvirDressesHandlerMixin:
         req_path, query_string = _resolve_request_target(self.path)
         target_db = Path(self.db_path).resolve()
         try:
-            if self.auto_seed:
+            if self.auto_seed and sqlite_fallback_needed():
                 _ensure_seeded(target_db)
             body = self._read_json_body() if method in ("POST", "PATCH", "PUT") else {}
             status, data, cookies = handle_api_request(
@@ -154,12 +181,16 @@ class TanvirDressesHandlerMixin:
         if req_path.startswith("/api/placeholder/"):
             slug = req_path[len("/api/placeholder/"):].strip("/")
             svg_bytes = render_placeholder_svg(slug).encode("utf-8")
+            body, is_gz = self._maybe_gzip(svg_bytes, "image/svg+xml; charset=utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
-            self.send_header("Content-Length", str(len(svg_bytes)))
-            self.send_header("Cache-Control", "public, max-age=86400")
+            if is_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400")
             self.end_headers()
-            self.wfile.write(svg_bytes)
+            self.wfile.write(body)
             return
 
         if req_path.startswith("/api/"):
@@ -186,15 +217,19 @@ class TanvirDressesHandlerMixin:
             cloud_media = get_cloud_uploaded_image(target_upload.name)
             if cloud_media is not None:
                 raw_bytes, ctype = cloud_media
+                body, is_gz = self._maybe_gzip(raw_bytes, ctype)
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(raw_bytes)))
-                self.send_header("Cache-Control", "public, max-age=86400")
+                if is_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
                 self.end_headers()
                 if getattr(self, "command", "GET") != "HEAD":
-                    self.wfile.write(raw_bytes)
+                    self.wfile.write(body)
                 return
-            self._send_file(target_upload)
+            self._send_file(target_upload, cache_control="public, max-age=31536000, immutable")
             return
 
         if req_path.startswith("/static/"):
