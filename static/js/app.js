@@ -1203,6 +1203,180 @@
     grid.innerHTML = items.map(renderProductCard).join("");
   }
 
+  function statusClass(val) {
+    return String(val || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  }
+
+  function openCancelOrderModal(order) {
+    const isPaid = order.payment_status === "Paid";
+    openModal(
+      `Cancel Order #${order.order_number}`,
+      `
+      <form id="cancelOrderForm" data-order-id="${order.id}" class="form-grid">
+        <div class="detail-card" style="background:#fafafc;">
+          <div><strong>${order.items.length} item(s)</strong> · Order Total: <strong>${inr(order.total_payable)}</strong></div>
+          <div class="muted-text" style="margin-top:4px;">Payment: ${esc(order.payment_method)} (${esc(order.payment_status)})</div>
+        </div>
+
+        ${
+          isPaid
+            ? `
+              <div class="refund-banner">
+                <strong>Refund Information:</strong> You paid <strong>${inr(order.total_payable)}</strong> online. Since payment goes directly to the seller, enter your UPI ID below so the seller sends a full refund within 3–5 business days.
+              </div>
+              <div>
+                <label class="field-label">Your Refund UPI ID *</label>
+                <input type="text" class="field-input" id="cancelRefundUpi" placeholder="e.g. yourname@okicici or 9876543210@ybl" required />
+              </div>`
+            : `
+              <div class="refund-banner neutral">
+                <strong>No Refund Needed:</strong> No money was collected for this ${esc(order.payment_method)} (${esc(order.payment_status)}) order. Cancelling will release your order immediately at ₹0 charge.
+              </div>`
+        }
+
+        <div>
+          <label class="field-label">Reason for Cancellation *</label>
+          <select class="field-input" id="cancelReason" required>
+            <option value="Ordered by mistake">Ordered by mistake</option>
+            <option value="Need a different size or color">Need a different size or color</option>
+            <option value="Delivery taking too long">Delivery taking too long</option>
+            <option value="Need to change delivery address">Need to change delivery address</option>
+            <option value="Found a better alternative">Found a better alternative</option>
+          </select>
+        </div>
+
+        <div>
+          <label class="field-label">Additional Notes (Optional)</label>
+          <textarea class="field-input" id="cancelNotes" rows="2" placeholder="Any extra note for the seller..."></textarea>
+        </div>
+
+        <div style="display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary" data-close-modal="1">Keep Order</button>
+          <button type="submit" class="btn btn-danger-outline">Confirm Cancellation</button>
+        </div>
+      </form>
+      `
+    );
+  }
+
+  function openReturnItemModal(order, item) {
+    const isDefectOnly = item.return_type === "defect_only";
+    const reasons = isDefectOnly
+      ? [
+          "Defective / Damaged product received",
+          "Wrong item / wrong size delivered",
+          "Parts / items missing from package",
+        ]
+      : [
+          "Size / Fit does not match",
+          "Quality / fabric not as expected",
+          "Defective / Damaged product received",
+          "Wrong item / wrong size delivered",
+          "Product looks different from photos",
+        ];
+
+    openModal(
+      `Return & Refund — #${order.order_number}`,
+      `
+      <form id="returnItemForm" data-order-id="${order.id}" data-item-id="${item.id}" class="form-grid">
+        <div class="detail-card" style="background:#fafafc; display:flex; gap:12px; align-items:center;">
+          <img src="${esc(item.product_image)}" alt="" style="width:52px; height:64px; object-fit:cover; border-radius:8px;" />
+          <div>
+            <strong>${esc(item.product_title)}</strong>
+            <div class="muted-text">Size: ${esc(item.size)} · Color: ${esc(item.color)} · Qty: ${item.quantity}</div>
+            <div>Item Refund Amount: <strong>${inr(item.line_total)}</strong></div>
+          </div>
+        </div>
+
+        ${
+          isDefectOnly
+            ? `<div class="refund-banner">This item was bought under <strong>Wrong / Defect Only</strong> return protection — only wrong, damaged, or defective reasons are eligible.</div>`
+            : `<div class="refund-banner completed"><strong>7-Day Easy Return:</strong> Once approved and picked up by the seller, <strong>${inr(item.line_total)}</strong> will be refunded directly to your UPI ID.</div>`
+        }
+
+        <div>
+          <label class="field-label">Reason for Return *</label>
+          <select class="field-input" id="returnReason" required>
+            ${reasons.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("")}
+          </select>
+        </div>
+
+        <div>
+          <label class="field-label">Your Refund UPI ID *</label>
+          <input type="text" class="field-input" id="returnRefundUpi" placeholder="e.g. yourname@oksbi or 9876543210@ybl" required />
+          <div class="muted-text" style="font-size:0.78rem; margin-top:4px;">Required for both Prepaid UPI and Cash on Delivery (COD) returns so the seller can send your refund via UPI.</div>
+        </div>
+
+        <div>
+          <label class="field-label">Pickup Note / Issue Details (Optional)</label>
+          <textarea class="field-input" id="returnNotes" rows="2" placeholder="Describe any defect or pickup preference..."></textarea>
+        </div>
+
+        <div style="display:flex; gap:10px; justify-content:flex-end;">
+          <button type="button" class="btn btn-secondary" data-close-modal="1">Cancel</button>
+          <button type="submit" class="btn btn-primary">Submit Return Request</button>
+        </div>
+      </form>
+      `
+    );
+  }
+
+  function openExchangeItemModal(order, item) {
+    const sizes = Array.isArray(item.available_sizes) && item.available_sizes.length ? item.available_sizes : [item.size || "Free Size"];
+    const colors = Array.isArray(item.available_colors) && item.available_colors.length ? item.available_colors : [item.color || "Standard"];
+
+    openModal(
+      `Exchange Item — #${order.order_number}`,
+      `
+      <form id="exchangeItemForm" data-order-id="${order.id}" data-item-id="${item.id}" class="form-grid">
+        <div class="detail-card" style="background:#fafafc; display:flex; gap:12px; align-items:center;">
+          <img src="${esc(item.product_image)}" alt="" style="width:52px; height:64px; object-fit:cover; border-radius:8px;" />
+          <div>
+            <strong>${esc(item.product_title)}</strong>
+            <div class="muted-text">Current Variant: Size <strong>${esc(item.size)}</strong> · Color <strong>${esc(item.color)}</strong></div>
+            <div class="muted-text">No extra payment needed for direct size/color replacement.</div>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">Select New Size *</label>
+            <select class="field-input" id="exchangeSize" required>
+              ${sizes.map((s) => `<option value="${esc(s)}" ${s === item.size ? "selected" : ""}>${esc(s)}${s === item.size ? " (Current)" : ""}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <label class="field-label">Select New Color *</label>
+            <select class="field-input" id="exchangeColor" required>
+              ${colors.map((c) => `<option value="${esc(c)}" ${c === item.color ? "selected" : ""}>${esc(c)}${c === item.color ? " (Current)" : ""}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label">Reason for Exchange *</label>
+          <select class="field-input" id="exchangeReason" required>
+            <option value="Need a different size">Need a different size (Too tight / loose)</option>
+            <option value="Need a different color">Need a different color</option>
+            <option value="Wrong size or color delivered">Wrong size or color delivered</option>
+            <option value="Damaged / Defective item — replacement">Damaged / Defective item — want replacement</option>
+          </select>
+        </div>
+
+        <div>
+          <label class="field-label">Notes for Seller (Optional)</label>
+          <textarea class="field-input" id="exchangeNotes" rows="2" placeholder="Any extra instructions..."></textarea>
+        </div>
+
+        <div style="display:flex; gap:10px; justify-content:flex-end;">
+          <button type="button" class="btn btn-secondary" data-close-modal="1">Cancel</button>
+          <button type="submit" class="btn btn-primary">Request Exchange</button>
+        </div>
+      </form>
+      `
+    );
+  }
+
   async function openOrdersView() {
     showView("viewOrders");
     const data = await api("/api/orders");
@@ -1226,15 +1400,47 @@
       .map((o) => {
         const doneSteps = new Set((o.tracking_steps || []).map((t) => t.step));
         const canCancel = o.status === "Placed" || o.status === "Packed";
+        const ordClass = statusClass(o.status);
+        const payClass = statusClass(o.payment_status);
+
+        let refundHtml = "";
+        if (o.refund_info) {
+          if (o.refund_info.status === "Completed") {
+            refundHtml = `
+              <div class="refund-banner completed">
+                ✔ <strong>Refund Completed:</strong> ${inr(o.refund_info.amount)} sent ${o.refund_info.upi_id ? `to <code>${esc(o.refund_info.upi_id)}</code>` : "by seller"}${o.refund_info.reference ? ` · Ref: <code>${esc(o.refund_info.reference)}</code>` : ""}.
+              </div>`;
+          } else {
+            refundHtml = `
+              <div class="refund-banner">
+                ⏳ <strong>Refund Initiated:</strong> Seller will refund <strong>${inr(o.refund_info.amount)}</strong>${o.refund_info.upi_id ? ` directly to <code>${esc(o.refund_info.upi_id)}</code>` : ""} within 3–5 business days.
+              </div>`;
+          }
+        } else if (o.status === "Cancelled") {
+          refundHtml = `<div class="refund-banner neutral">Order cancelled — ₹0 collected (unpaid order) and product stock restored.</div>`;
+        }
+
+        const reqNotes = (o.requests || [])
+          .filter((r) => r.request_type !== "cancel")
+          .map((r) => {
+            const detail =
+              r.request_type === "exchange"
+                ? `Exchange → <strong>${esc(r.exchange_size)}${r.exchange_color ? ` / ${esc(r.exchange_color)}` : ""}</strong>`
+                : `Return (${inr(r.refund_amount)} refund)`;
+            return `<div class="muted-text" style="font-size:0.82rem; margin:4px 0;">• ${detail}: <strong>${esc(r.status)}</strong> — ${esc(r.reason)}</div>`;
+          })
+          .join("");
+
         return `
         <article class="order-card">
           <div class="order-card-head">
             <div>
               <strong>Order #${esc(o.order_number)}</strong>
-              <span class="muted-text"> · ${esc(o.created_at.slice(0, 10))} · ${esc(o.payment_method)} (${esc(o.payment_status)})</span>
+              <span class="muted-text"> · ${esc(o.created_at.slice(0, 10))} · ${esc(o.payment_method)}</span>
+              <span class="status-pill ${payClass}" style="margin-left:6px; font-size:0.75rem;">${esc(o.payment_status)}</span>
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
-              <span class="status-pill ${esc(o.status)}">${esc(o.status)}</span>
+              <span class="status-pill ${ordClass}">${esc(o.status)}</span>
             </div>
           </div>
 
@@ -1245,32 +1451,47 @@
                     .map((st) => `<div class="step-node ${doneSteps.has(st) ? "done" : ""}">${doneSteps.has(st) ? "✔ " : ""}${st}</div>`)
                     .join("")}
                 </div>`
-              : `<div class="muted-text" style="color:var(--red); margin:10px 0;">Order cancelled — product stock restored.</div>`
+              : ""
           }
+          ${refundHtml}
+          ${reqNotes ? `<div style="margin-bottom:10px;">${reqNotes}</div>` : ""}
 
           <div style="display:grid; gap:10px;">
             ${o.items
-              .map(
-                (it) => `
-              <div style="display:flex; gap:12px; align-items:center;">
-                <img src="${esc(it.product_image)}" alt="${esc(it.product_title)}" style="width:56px; height:68px; object-fit:cover; border-radius:8px;" />
-                <div style="flex:1;">
-                  <div style="font-weight:600;">${esc(it.product_title)}</div>
-                  <div class="muted-text">Size: ${esc(it.size)} · Qty: ${it.quantity} · Item Status: <strong>${esc(it.item_status)}</strong></div>
-                </div>
-                <strong>${inr(it.line_total)}</strong>
-              </div>`
-              )
+              .map((it) => {
+                const isDelivered = it.item_status === "Delivered";
+                return `
+                  <div class="order-item-row">
+                    <div style="display:flex; gap:12px; align-items:center; flex:1; min-width:220px;">
+                      <img src="${esc(it.product_image)}" alt="${esc(it.product_title)}" style="width:56px; height:68px; object-fit:cover; border-radius:8px;" />
+                      <div style="flex:1;">
+                        <div style="font-weight:600;">${esc(it.product_title)}</div>
+                        <div class="muted-text">Size: <strong>${esc(it.size)}</strong>${it.color ? ` · Color: <strong>${esc(it.color)}</strong>` : ""} · Qty: ${it.quantity} · Status: <strong>${esc(it.item_status)}</strong></div>
+                      </div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                      <strong>${inr(it.line_total)}</strong>
+                      ${
+                        isDelivered
+                          ? `
+                            <button type="button" class="btn btn-sm btn-outline" data-exchange-item="${it.id}" data-order-id="${o.id}">🔄 Exchange</button>
+                            <button type="button" class="btn btn-sm btn-secondary" data-return-item="${it.id}" data-order-id="${o.id}">↩ Return</button>
+                          `
+                          : ""
+                      }
+                    </div>
+                  </div>`;
+              })
               .join("")}
           </div>
 
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:14px; padding-top:12px; border-top:1px solid #f0f1f6;">
             <div class="muted-text">Deliver to: <strong>${esc(o.customer_name)}</strong> (${esc(o.shipping_address.city || "")} ${esc(o.shipping_address.pincode || "")}) · Est: ${esc(o.estimated_delivery)}</div>
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-              <strong>Total Paid: ${inr(o.total_payable)}</strong>
+              <strong>Total: ${inr(o.total_payable)}</strong>
               <button type="button" class="btn btn-sm btn-secondary" data-view-bill="${o.id}">🧾 View / Print Bill</button>
               ${
-                o.payment_method === "UPI" && o.payment_status !== "Paid" && o.status !== "Cancelled" && o.upi_payment?.available
+                o.payment_method === "UPI" && o.payment_status !== "Paid" && !["Cancelled", "Refund Initiated", "Refunded"].includes(o.status) && o.payment_status !== "Cancelled" && o.upi_payment?.available
                   ? `<button type="button" class="btn btn-sm btn-primary" data-pay-order="${o.id}">📲 Pay via UPI QR</button>`
                   : ""
               }
@@ -1411,7 +1632,12 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-cancel-order], [data-pay-order], [data-view-bill], [data-copy-upi], [data-auth-tab]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-cancel-order], [data-return-item], [data-exchange-item], [data-pay-order], [data-view-bill], [data-copy-upi], [data-auth-tab], [data-close-modal]");
+
+      if (target?.dataset.closeModal) {
+        closeModal();
+        return;
+      }
 
       // Simple ID-targeted actions
       const btnId = e.target.id;
@@ -1723,14 +1949,25 @@
         return;
       }
       if (target.dataset.cancelOrder) {
-        try {
-          await api(`/api/orders/${target.dataset.cancelOrder}/cancel`, { method: "POST", body: {} });
-          toast("Order cancelled & inventory restored.");
-          await openOrdersView();
-          await loadProducts();
-        } catch (err) {
-          toast(err.message, "error");
-        }
+        const oid = Number(target.dataset.cancelOrder);
+        const ord = (state.orders || []).find((o) => o.id === oid);
+        if (ord) openCancelOrderModal(ord);
+        return;
+      }
+      if (target.dataset.returnItem) {
+        const itemId = Number(target.dataset.returnItem);
+        const oid = Number(target.dataset.orderId);
+        const ord = (state.orders || []).find((o) => o.id === oid);
+        const item = ord?.items?.find((i) => i.id === itemId);
+        if (ord && item) openReturnItemModal(ord, item);
+        return;
+      }
+      if (target.dataset.exchangeItem) {
+        const itemId = Number(target.dataset.exchangeItem);
+        const oid = Number(target.dataset.orderId);
+        const ord = (state.orders || []).find((o) => o.id === oid);
+        const item = ord?.items?.find((i) => i.id === itemId);
+        if (ord && item) openExchangeItemModal(ord, item);
         return;
       }
       if (target.dataset.authTab) {
@@ -1886,6 +2123,78 @@
           state.selectedAddressId = res.address.id;
           toast("Delivery address saved!");
           await openCheckoutModal();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "cancelOrderForm") {
+        e.preventDefault();
+        const oid = e.target.dataset.orderId;
+        const refundInput = $("cancelRefundUpi");
+        try {
+          const res = await api(`/api/orders/${oid}/cancel`, {
+            method: "POST",
+            body: {
+              reason: $("cancelReason").value,
+              notes: $("cancelNotes").value.trim(),
+              refund_upi_id: refundInput ? refundInput.value.trim() : "",
+            },
+          });
+          closeModal();
+          const ord = res.order;
+          toast(
+            ord.payment_status === "Refund Initiated"
+              ? `Order cancelled! Refund of ${inr(ord.total_payable)} initiated.`
+              : "Order cancelled & stock restored."
+          );
+          await openOrdersView();
+          await loadProducts();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "returnItemForm") {
+        e.preventDefault();
+        const oid = e.target.dataset.orderId;
+        const itemId = Number(e.target.dataset.itemId);
+        try {
+          await api(`/api/orders/${oid}/return`, {
+            method: "POST",
+            body: {
+              item_id: itemId,
+              reason: $("returnReason").value,
+              refund_upi_id: $("returnRefundUpi").value.trim(),
+              notes: $("returnNotes").value.trim(),
+            },
+          });
+          closeModal();
+          toast("Return & refund request submitted!");
+          await openOrdersView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "exchangeItemForm") {
+        e.preventDefault();
+        const oid = e.target.dataset.orderId;
+        const itemId = Number(e.target.dataset.itemId);
+        try {
+          await api(`/api/orders/${oid}/exchange`, {
+            method: "POST",
+            body: {
+              item_id: itemId,
+              exchange_size: $("exchangeSize").value,
+              exchange_color: $("exchangeColor").value,
+              reason: $("exchangeReason").value,
+              notes: $("exchangeNotes").value.trim(),
+            },
+          });
+          closeModal();
+          toast("Exchange request submitted to the seller!");
+          await openOrdersView();
         } catch (err) {
           toast(err.message, "error");
         }

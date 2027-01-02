@@ -196,6 +196,26 @@ CREATE TABLE IF NOT EXISTS email_logs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS order_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    order_item_id INTEGER REFERENCES order_items(id) ON DELETE CASCADE,
+    seller_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    owner_key TEXT NOT NULL,
+    request_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'Requested',
+    reason TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    exchange_size TEXT NOT NULL DEFAULT '',
+    exchange_color TEXT NOT NULL DEFAULT '',
+    refund_amount REAL NOT NULL DEFAULT 0,
+    refund_upi_id TEXT NOT NULL DEFAULT '',
+    refund_reference TEXT NOT NULL DEFAULT '',
+    refund_status TEXT NOT NULL DEFAULT 'None',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_slug);
 CREATE INDEX IF NOT EXISTS idx_products_active ON products(is_active);
 CREATE INDEX IF NOT EXISTS idx_cart_owner ON cart_items(owner_key);
@@ -203,6 +223,9 @@ CREATE INDEX IF NOT EXISTS idx_orders_owner ON orders(owner_key);
 CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id);
 CREATE INDEX IF NOT EXISTS idx_email_logs_seller ON email_logs(seller_id);
 CREATE INDEX IF NOT EXISTS idx_email_logs_order ON email_logs(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_requests_order ON order_requests(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_requests_seller ON order_requests(seller_id);
+CREATE INDEX IF NOT EXISTS idx_order_requests_owner ON order_requests(owner_key);
 """
 
 

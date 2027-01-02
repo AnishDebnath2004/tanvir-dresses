@@ -86,14 +86,31 @@ def build_seller_order_email(
     seller_subtotal = sum(int(it.get("line_total") or 0) for it in seller_items)
     addr_lines = _format_address_lines(order)
 
+    extra_note = str(order.get("_event_note") or "").strip()
+
     if event == "payment_confirmed":
         subject = _clean_header(f"[TANVIR DRESSES] UPI Payment Confirmed — {order_number} ({_format_inr(seller_subtotal)})")
         headline = "UPI Payment Confirmed — Ready for Dispatch"
         intro = f"Hi {shop_name}, the customer has confirmed online UPI payment for order {order_number}."
+    elif event == "cancelled":
+        subject = _clean_header(f"[TANVIR DRESSES] Order Cancelled — {order_number} ({pay_status})")
+        headline = "Order Cancelled by Customer"
+        intro = f"Hi {shop_name}, order {order_number} was cancelled by {customer_name}. Product stock has been restored automatically."
+    elif event == "return_requested":
+        subject = _clean_header(f"[TANVIR DRESSES] Return Request — {order_number}")
+        headline = "Customer Requested Return & Refund"
+        intro = f"Hi {shop_name}, {customer_name} requested a return for item(s) in delivered order {order_number}. Review it in Supplier Studio."
+    elif event == "exchange_requested":
+        subject = _clean_header(f"[TANVIR DRESSES] Exchange Request — {order_number}")
+        headline = "Customer Requested Size / Color Exchange"
+        intro = f"Hi {shop_name}, {customer_name} requested an exchange for delivered order {order_number}. Review the requested variant in Supplier Studio."
     else:
         subject = _clean_header(f"[TANVIR DRESSES] New Order {order_number} from {customer_name} ({_format_inr(seller_subtotal)})")
         headline = "New Customer Order Received"
         intro = f"Hi {shop_name}, you received a new order on TANVIR DRESSES. Please review the items and customer shipping address below."
+
+    if extra_note:
+        intro = f"{intro} {extra_note}"
 
     item_text_rows = []
     item_html_rows = []

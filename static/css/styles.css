@@ -1210,14 +1210,56 @@ code {
   color: var(--brand-dark);
 }
 
-.status-pill.Delivered {
+.status-pill.Delivered,
+.status-pill.Exchanged,
+.status-pill.Refunded {
   background: var(--green-soft);
   color: var(--green);
 }
 
-.status-pill.Cancelled {
+.status-pill.Cancelled,
+.status-pill.Returned {
   background: #fef2f2;
   color: var(--red);
+}
+
+.status-pill.ReturnRequested,
+.status-pill.ReturnApproved,
+.status-pill.ExchangeRequested,
+.status-pill.ExchangeApproved,
+.status-pill.RefundInitiated {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.refund-banner {
+  margin: 10px 0 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+  border: 1px solid #f0e4b4;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.refund-banner.completed {
+  border-color: #b7ebd6;
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+.refund-banner.neutral {
+  border-color: #f3d2d2;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.order-item-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
 }
 
 .stepper {

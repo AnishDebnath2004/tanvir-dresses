@@ -992,6 +992,7 @@ class _FakeSupabaseRest:
                 "orders",
                 "order_items",
                 "email_logs",
+                "order_requests",
             )
         }
         self.seq: dict[str, int] = {t: 0 for t in self.tables}
@@ -1958,6 +1959,243 @@ class PerformanceOptimizationTests(unittest.TestCase):
         finally:
             ka_srv.shutdown()
             ka_srv.server_close()
+
+
+class AfterSalesCancelReturnExchangeTests(unittest.TestCase):
+    def test_12_cancel_refund_return_and_exchange_flows(self) -> None:
+        from server import create_server
+
+        with (
+            patch.dict(os.environ, {"TANVIR_FORCE_SQLITE": "1"}, clear=False),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            tmp_db = Path(td) / "aftersales.db"
+            srv = create_server(host="127.0.0.1", port=0, db_path=tmp_db)
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                seller = HttpClient(base_url)
+                st, _ = seller.request(
+                    "POST",
+                    "/api/auth/register",
+                    {
+                        "name": "Meena Handloom",
+                        "email": "meena.returns@example.com",
+                        "password": "Password123",
+                        "role": "supplier",
+                        "shop_name": "Meena Looms",
+                        "upi_id": "meenalooms@okicici",
+                    },
+                )
+                self.assertEqual(st, 201)
+
+                st, prod_res = seller.request(
+                    "POST",
+                    "/api/supplier/products",
+                    {
+                        "title": "Festive Chanderi Set",
+                        "category_slug": "women-ethnic",
+                        "subcategory": "Kurta Sets",
+                        "description": "Embroidered festive kurta set.",
+                        "price": 600,
+                        "mrp": 1200,
+                        "wrong_defect_discount": 20,
+                        "stock": 10,
+                        "sizes": ["S", "M", "L"],
+                        "colors": ["Red", "Blue"],
+                    },
+                )
+                self.assertEqual(st, 201)
+                pid = prod_res["product"]["id"]
+
+                buyer = HttpClient(base_url)
+                st, _ = buyer.request(
+                    "POST",
+                    "/api/auth/register",
+                    {"name": "Anjali Das", "email": "anjali.ret@example.com", "password": "Password123"},
+                )
+                self.assertEqual(st, 201)
+
+                # --- 1. Prepaid UPI Order Cancel + Refund QR + Mark Refunded ---
+                buyer.request("POST", "/api/cart", {"product_id": pid, "size": "M", "color": "Red", "quantity": 1})
+                st, placed = buyer.request(
+                    "POST",
+                    "/api/orders",
+                    {
+                        "payment_method": "UPI",
+                        "address": {
+                            "full_name": "Anjali Das",
+                            "phone": "9811122233",
+                            "house": "10 Salt Lake",
+                            "street": "Sector 2",
+                            "pincode": "700091",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                )
+                self.assertEqual(st, 201)
+                oid1 = placed["order"]["id"]
+                st, _ = buyer.request("POST", f"/api/orders/{oid1}/confirm-payment", {})
+                self.assertEqual(st, 200)
+
+                st, cancel_res = buyer.request(
+                    "POST",
+                    f"/api/orders/{oid1}/cancel",
+                    {"reason": "Ordered by mistake", "refund_upi_id": "anjali@ybl"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(cancel_res["order"]["status"], "Cancelled")
+                self.assertEqual(cancel_res["order"]["payment_status"], "Refund Initiated")
+                self.assertEqual(cancel_res["order"]["refund_info"]["upi_id"], "anjali@ybl")
+
+                # Stock restored to 10
+                _, p_chk = buyer.request("GET", f"/api/products/{pid}")
+                self.assertEqual(p_chk["product"]["stock"], 10)
+
+                # Seller sees cancel refund request + buyer UPI refund QR
+                st, dash = seller.request("GET", "/api/supplier/dashboard")
+                self.assertEqual(st, 200)
+                cancel_req = dash["requests"][0]
+                self.assertEqual(cancel_req["request_type"], "cancel")
+                self.assertEqual(cancel_req["refund_status"], "Initiated")
+                self.assertIn("pa=anjali@ybl", cancel_req["refund_qr"]["upi_uri"])
+
+                # Seller marks refund sent with UTR
+                st, ref_done = seller.request(
+                    "PATCH",
+                    f"/api/supplier/requests/{cancel_req['id']}",
+                    {"action": "refund", "refund_reference": "UTR88776655"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(ref_done["payment_status"], "Refunded")
+
+                _, ord1_after = buyer.request("GET", f"/api/orders/{oid1}")
+                self.assertEqual(ord1_after["order"]["payment_status"], "Refunded")
+                self.assertEqual(ord1_after["order"]["refund_info"]["status"], "Completed")
+                self.assertEqual(ord1_after["order"]["refund_info"]["reference"], "UTR88776655")
+
+                # --- 2. Delivered Order Return (defect_only policy + pickup stock restore + refund) ---
+                buyer.request(
+                    "POST",
+                    "/api/cart",
+                    {"product_id": pid, "size": "S", "color": "Red", "return_type": "defect_only", "quantity": 1},
+                )
+                st, placed2 = buyer.request(
+                    "POST",
+                    "/api/orders",
+                    {
+                        "payment_method": "COD",
+                        "address": {
+                            "full_name": "Anjali Das",
+                            "phone": "9811122233",
+                            "house": "10 Salt Lake",
+                            "street": "Sector 2",
+                            "pincode": "700091",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                )
+                self.assertEqual(st, 201)
+                oid2 = placed2["order"]["id"]
+                item2_id = placed2["order"]["items"][0]["id"]
+                for step in ("Packed", "Shipped", "Delivered"):
+                    st, _ = seller.request("PATCH", f"/api/supplier/orders/{item2_id}/status", {"status": step})
+                    self.assertEqual(st, 200)
+
+                # Delivered order cannot be cancelled
+                st, err_c = buyer.request("POST", f"/api/orders/{oid2}/cancel", {})
+                self.assertEqual(err_c and st, 400)
+
+                # defect_only item rejects non-defect return reason
+                st, err_r = buyer.request(
+                    "POST",
+                    f"/api/orders/{oid2}/return",
+                    {"item_id": item2_id, "reason": "Size issue", "refund_upi_id": "anjali@ybl"},
+                )
+                self.assertEqual(st, 400)
+
+                # Valid defect reason succeeds
+                st, ret_res = buyer.request(
+                    "POST",
+                    f"/api/orders/{oid2}/return",
+                    {"item_id": item2_id, "reason": "Defective / Damaged stitching", "refund_upi_id": "anjali@ybl"},
+                )
+                self.assertEqual(st, 200)
+                ret_req_id = ret_res["request"]["id"]
+                self.assertEqual(ret_res["order"]["status"], "Return Requested")
+
+                # Seller approves -> marks returned (restores stock) -> refunds
+                st, _ = seller.request("PATCH", f"/api/supplier/requests/{ret_req_id}", {"action": "approve"})
+                self.assertEqual(st, 200)
+                st, _ = seller.request("PATCH", f"/api/supplier/requests/{ret_req_id}", {"action": "complete"})
+                self.assertEqual(st, 200)
+                _, p_chk2 = buyer.request("GET", f"/api/products/{pid}")
+                self.assertEqual(p_chk2["product"]["stock"], 10)
+                st, ref2 = seller.request(
+                    "PATCH",
+                    f"/api/supplier/requests/{ret_req_id}",
+                    {"action": "refund", "refund_reference": "UTR554433"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(ref2["payment_status"], "Refunded")
+
+                # --- 3. Delivered Order Exchange (Size & Color replacement) ---
+                buyer.request("POST", "/api/cart", {"product_id": pid, "size": "S", "color": "Red", "quantity": 1})
+                st, placed3 = buyer.request(
+                    "POST",
+                    "/api/orders",
+                    {
+                        "payment_method": "COD",
+                        "address": {
+                            "full_name": "Anjali Das",
+                            "phone": "9811122233",
+                            "house": "10 Salt Lake",
+                            "street": "Sector 2",
+                            "pincode": "700091",
+                            "city": "Kolkata",
+                            "state": "West Bengal",
+                        },
+                    },
+                )
+                self.assertEqual(st, 201)
+                oid3 = placed3["order"]["id"]
+                item3_id = placed3["order"]["items"][0]["id"]
+                for step in ("Packed", "Shipped", "Delivered"):
+                    seller.request("PATCH", f"/api/supplier/orders/{item3_id}/status", {"status": step})
+
+                # Invalid size rejected
+                st, _ = buyer.request(
+                    "POST",
+                    f"/api/orders/{oid3}/exchange",
+                    {"item_id": item3_id, "exchange_size": "XXL", "exchange_color": "Blue", "reason": "Need larger size"},
+                )
+                self.assertEqual(st, 400)
+
+                # Valid exchange
+                st, ex_res = buyer.request(
+                    "POST",
+                    f"/api/orders/{oid3}/exchange",
+                    {"item_id": item3_id, "exchange_size": "L", "exchange_color": "Blue", "reason": "Need larger size"},
+                )
+                self.assertEqual(st, 200)
+                ex_req_id = ex_res["request"]["id"]
+                self.assertEqual(ex_res["order"]["status"], "Exchange Requested")
+
+                st, _ = seller.request("PATCH", f"/api/supplier/requests/{ex_req_id}", {"action": "approve"})
+                self.assertEqual(st, 200)
+                st, _ = seller.request("PATCH", f"/api/supplier/requests/{ex_req_id}", {"action": "complete"})
+                self.assertEqual(st, 200)
+
+                _, ord3_after = buyer.request("GET", f"/api/orders/{oid3}")
+                self.assertEqual(ord3_after["order"]["status"], "Exchanged")
+                self.assertEqual(ord3_after["order"]["items"][0]["size"], "L")
+                self.assertEqual(ord3_after["order"]["items"][0]["color"], "Blue")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

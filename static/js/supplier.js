@@ -11,6 +11,7 @@
     catalogQuery: "",
     lowStockThreshold: 10,
     orderFilter: "all",
+    returnsFilter: "all",
     txnMethodFilter: "all",
     txnPayStatusFilter: "all",
     txnDateFrom: "",
@@ -409,7 +410,7 @@
 
     orders.forEach((o) => {
       const amt = Number(o.line_total || 0);
-      if (o.item_status === "Cancelled") {
+      if (o.item_status === "Cancelled" || o.item_status === "Returned") {
         cancelledCount += 1;
         cancelledRevenue += amt;
         return;
@@ -764,12 +765,55 @@
     `);
   }
 
+  function openRefundModal(reqOrOrder) {
+    const isReq = Boolean(reqOrOrder.request_type);
+    const amount = Number(isReq ? reqOrOrder.refund_amount : reqOrOrder.order_total_payable || reqOrOrder.line_total || 0);
+    const upi = isReq ? reqOrOrder.refund_upi_id : "";
+    const qr = isReq ? reqOrOrder.refund_qr : null;
+    const orderNum = reqOrOrder.order_number || "";
+
+    openModal(
+      `Send Refund — Order #${orderNum}`,
+      `
+      <form id="sellerRefundForm" data-req-id="${isReq ? reqOrOrder.id : ""}" data-order-item-id="${isReq ? "" : reqOrOrder.id}" class="form-grid">
+        <div class="detail-box">
+          <div>Customer: <strong>${esc(reqOrOrder.customer_name || "Buyer")}</strong></div>
+          <div>Refund Amount: <strong style="color:var(--brand-dark); font-size:1.1rem;">${inr(amount, true)}</strong></div>
+          ${upi ? `<div>Buyer Refund UPI ID: <code>${esc(upi)}</code></div>` : `<div class="muted-text" style="color:var(--amber);">Buyer did not attach a Refund UPI ID — confirm transfer method directly before marking refunded.</div>`}
+        </div>
+
+        ${
+          qr
+            ? `
+              <div class="upi-qr-preview-box">
+                <img src="${esc(qr.qr_data_uri)}" alt="Refund UPI QR" class="upi-qr-img" />
+                <div><strong>Scan to Pay ${inr(qr.amount, true)}</strong> to <code>${esc(qr.upi_id)}</code></div>
+                <a href="${esc(qr.upi_uri)}" class="btn btn-sm btn-outline">📲 Open UPI App to Refund</a>
+              </div>`
+            : ""
+        }
+
+        <div>
+          <label class="field-label">UPI Transaction ID / UTR Reference (Optional)</label>
+          <input type="text" class="field-input" id="refundRefInput" placeholder="e.g. UTR402918273645" maxlength="60" />
+        </div>
+
+        <div style="display:flex; gap:10px; justify-content:flex-end;">
+          <button type="button" class="btn btn-secondary" data-close-modal="1">Cancel</button>
+          <button type="submit" class="btn btn-primary">✔ Mark Refund Sent</button>
+        </div>
+      </form>
+      `
+    );
+  }
+
   function openOrderDetailModal(o) {
     const addr = formatFullAddress(o);
     const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
     const nextStatus = nextMap[o.item_status];
     const payCls = statusClass(o.payment_status);
     const steps = Array.isArray(o.tracking_steps) ? o.tracking_steps : [];
+    const matchingReq = (state.dashboard?.requests || []).find((r) => Number(r.order_id) === Number(o.order_id) && r.refund_status === "Initiated");
 
     openModal(
       `Order ${o.order_number} · Details & Shipping Slip`,
@@ -835,7 +879,12 @@
 
       <div class="modal-actions-bar">
         <button type="button" class="btn btn-outline" data-print-order-item="${o.id}">🖨 Print Packing / Shipping Slip</button>
-        <div style="display:flex; gap:8px;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          ${
+            o.payment_status === "Refund Initiated"
+              ? `<button type="button" class="btn btn-primary" data-open-refund-order="${o.id}" data-open-refund-req="${matchingReq ? matchingReq.id : ""}">💸 Send / Mark Refund</button>`
+              : ""
+          }
           ${
             nextStatus
               ? `<button type="button" class="btn btn-primary" data-advance-order-item="${o.id}" data-next-status="${nextStatus}">Mark ${nextStatus}</button>`
@@ -857,11 +906,13 @@
     const stats = dash.stats;
     const view = state.view;
     const stockSummary = computeStockSummary(dash.products, state.lowStockThreshold);
+    const openAfterSales = (stats.pending_returns_count || 0) + (stats.pending_exchanges_count || 0) + (dash.requests || []).filter((r) => r.refund_status === "Initiated").length;
     const upiId = (dash.seller && dash.seller.upi_id) || state.user.upi_id || "";
     const viewMeta = {
       overview: { title: "Seller Overview", sub: "Monitor revenue, catalog stock alerts, and pending dispatches." },
       catalog: { title: "Catalog & Stock Report", sub: "Manage listings, track low-stock thresholds, and export inventory reports." },
       orders: { title: "Orders & Fulfillment", sub: "Inspect full customer addresses, print packing slips, and update dispatch stages." },
+      returns: { title: "Returns, Exchanges & Refunds", sub: "Approve returns/exchanges, restore returned stock, and send buyer UPI refunds." },
       transactions: { title: "Transactions & Payouts", sub: "Track payment statuses, UPI vs COD splits, dates, and export statements." },
       payments: { title: "UPI & Payouts", sub: "Upload your Seller UPI ID to generate automatic payment QR codes for buyers." },
     }[view];
@@ -891,6 +942,10 @@
             <button type="button" class="nav-item-btn ${view === "orders" ? "active" : ""}" data-sup-view="orders">
               <span>📦 Orders</span>
               <span class="nav-count">${stats.pending_orders}</span>
+            </button>
+            <button type="button" class="nav-item-btn ${view === "returns" ? "active" : ""}" data-sup-view="returns">
+              <span>🔁 Returns &amp; Refunds</span>
+              <span class="nav-count ${openAfterSales > 0 ? "warn" : ""}">${openAfterSales}</span>
             </button>
             <button type="button" class="nav-item-btn ${view === "transactions" ? "active" : ""}" data-sup-view="transactions">
               <span>🧾 Transactions</span>
@@ -925,6 +980,8 @@
                 ? renderOverviewView(dash)
                 : view === "catalog"
                 ? renderCatalogView(dash)
+                : view === "returns"
+                ? renderReturnsView(dash)
                 : view === "transactions"
                 ? renderTransactionsView(dash)
                 : view === "payments"
@@ -1266,7 +1323,18 @@
   function renderOrdersView(dash) {
     const filtered = dash.orders.filter((o) => state.orderFilter === "all" || o.item_status === state.orderFilter);
     const nextMap = { Placed: "Packed", Packed: "Shipped", Shipped: "Delivered" };
-    const statuses = ["all", "Placed", "Packed", "Shipped", "Delivered", "Cancelled"];
+    const statuses = [
+      "all",
+      "Placed",
+      "Packed",
+      "Shipped",
+      "Delivered",
+      "Cancelled",
+      "Return Requested",
+      "Exchange Requested",
+      "Returned",
+      "Exchanged",
+    ];
 
     return `
       <div class="filter-pills">
@@ -1290,6 +1358,7 @@
                       const nextStatus = nextMap[o.item_status];
                       const addr = formatFullAddress(o);
                       const payCls = statusClass(o.payment_status);
+                      const stCls = statusClass(o.item_status);
                       return `
                         <tr>
                           <td>
@@ -1318,7 +1387,7 @@
                             <div>${o.quantity} × ${inr(o.unit_effective_price || o.unit_price || o.line_total)}</div>
                             <strong>${inr(o.line_total)}</strong>
                           </td>
-                          <td><span class="status-pill ${esc(o.item_status)}">${esc(o.item_status)}</span></td>
+                          <td><span class="status-pill ${stCls}">${esc(o.item_status)}</span></td>
                           <td>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
                               <button type="button" class="btn btn-sm btn-secondary" data-view-order-item="${o.id}">Details / Slip</button>
@@ -1333,6 +1402,123 @@
                     })
                     .join("")
                 : `<tr><td colspan="7" style="text-align:center; padding:28px;" class="muted-text">No orders in this status.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderReturnsView(dash) {
+    const reqs = Array.isArray(dash.requests) ? dash.requests : [];
+    const s = dash.stats || {};
+    const filtered = reqs.filter((r) => {
+      if (state.returnsFilter === "return") return r.request_type === "return";
+      if (state.returnsFilter === "exchange") return r.request_type === "exchange";
+      if (state.returnsFilter === "cancel") return r.request_type === "cancel";
+      if (state.returnsFilter === "refund_due") return r.refund_status === "Initiated";
+      return true;
+    });
+    const typeLabel = { cancel: "Cancelled", return: "Return", exchange: "Exchange" };
+
+    return `
+      <div class="summary-strip">
+        <div class="summary-card ${(s.pending_returns_count || 0) > 0 ? "warn" : ""}">
+          <span>Open Return Requests</span>
+          <strong>${s.pending_returns_count || 0}</strong>
+          <small>Approve, receive item, &amp; refund</small>
+        </div>
+        <div class="summary-card ${(s.pending_exchanges_count || 0) > 0 ? "warn" : ""}">
+          <span>Open Exchange Requests</span>
+          <strong>${s.pending_exchanges_count || 0}</strong>
+          <small>Confirm &amp; ship new size/color</small>
+        </div>
+        <div class="summary-card ${(s.pending_refund_amount || 0) > 0 ? "danger" : ""}">
+          <span>Pending Buyer Refunds</span>
+          <strong>${inr(s.pending_refund_amount || 0, true)}</strong>
+          <small>Transfer to buyer Refund UPI ID</small>
+        </div>
+        <div class="summary-card">
+          <span>Completed Refunds</span>
+          <strong>${inr(s.refunded_revenue || 0, true)}</strong>
+          <small>Total settled to buyers</small>
+        </div>
+      </div>
+
+      <div class="filter-pills">
+        <button type="button" class="chip-btn ${state.returnsFilter === "all" ? "active" : ""}" data-ret-filter="all">All Requests (${reqs.length})</button>
+        <button type="button" class="chip-btn ${state.returnsFilter === "return" ? "active" : ""}" data-ret-filter="return">Returns</button>
+        <button type="button" class="chip-btn ${state.returnsFilter === "exchange" ? "active" : ""}" data-ret-filter="exchange">Exchanges</button>
+        <button type="button" class="chip-btn ${state.returnsFilter === "cancel" ? "active" : ""}" data-ret-filter="cancel">Cancellations</button>
+        <button type="button" class="chip-btn ${state.returnsFilter === "refund_due" ? "active" : ""}" data-ret-filter="refund_due">Pending Refund</button>
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Date &amp; Order #</th><th>Type</th><th>Product &amp; Details</th><th>Customer</th><th>Refund &amp; UPI</th><th>Status</th><th>Seller Action</th></tr>
+          </thead>
+          <tbody>
+            ${
+              filtered.length
+                ? filtered
+                    .map((r) => {
+                      const stCls = statusClass(r.status);
+                      const refCls = statusClass(r.refund_status);
+                      let actions = "";
+                      if (r.request_type === "return" && r.status === "Requested") {
+                        actions += `<button type="button" class="btn btn-sm btn-primary" data-req-action="approve" data-req-id="${r.id}">Approve</button>`;
+                        actions += `<button type="button" class="btn btn-sm btn-danger-outline" data-req-action="reject" data-req-id="${r.id}">Reject</button>`;
+                      } else if (r.request_type === "return" && r.status === "Approved") {
+                        actions += `<button type="button" class="btn btn-sm btn-secondary" data-req-action="complete" data-req-id="${r.id}">Mark Picked Up</button>`;
+                      } else if (r.request_type === "exchange" && r.status === "Requested") {
+                        actions += `<button type="button" class="btn btn-sm btn-primary" data-req-action="approve" data-req-id="${r.id}">Approve</button>`;
+                        actions += `<button type="button" class="btn btn-sm btn-danger-outline" data-req-action="reject" data-req-id="${r.id}">Reject</button>`;
+                      } else if (r.request_type === "exchange" && r.status === "Approved") {
+                        actions += `<button type="button" class="btn btn-sm btn-primary" data-req-action="complete" data-req-id="${r.id}">Mark Exchanged</button>`;
+                      }
+                      if (r.refund_status === "Initiated") {
+                        actions += `<button type="button" class="btn btn-sm btn-outline" data-open-refund-req="${r.id}">💸 Refund QR / Mark Paid</button>`;
+                      }
+
+                      const variantInfo =
+                        r.request_type === "exchange"
+                          ? `<div><strong>${esc(r.current_size)}/${esc(r.current_color)} → ${esc(r.exchange_size)}/${esc(r.exchange_color)}</strong></div>`
+                          : "";
+                      return `
+                        <tr>
+                          <td>
+                            <strong>${esc(r.order_number)}</strong>
+                            <div class="muted-text" style="font-size:0.78rem;">${esc(fmtDateTime(r.created_at))}</div>
+                          </td>
+                          <td><span class="status-pill MethodBadge">${esc(typeLabel[r.request_type] || r.request_type)}</span></td>
+                          <td>
+                            <strong>${esc(r.product_title)}</strong>
+                            ${variantInfo}
+                            <div class="muted-text" style="font-size:0.8rem;">${esc(r.reason)}${r.notes ? ` — ${esc(r.notes)}` : ""}</div>
+                          </td>
+                          <td>
+                            <div>${esc(r.customer_name)}</div>
+                            <div class="muted-text" style="font-size:0.78rem;">${esc(r.customer_phone || r.shipping_city)}</div>
+                          </td>
+                          <td>
+                            ${
+                              r.refund_amount > 0
+                                ? `<strong>${inr(r.refund_amount, true)}</strong>
+                                   <div style="margin-top:3px;"><span class="status-pill ${refCls}">${esc(r.refund_status)}</span></div>
+                                   ${r.refund_upi_id ? `<div class="muted-text" style="font-size:0.76rem;"><code>${esc(r.refund_upi_id)}</code></div>` : ""}
+                                   ${r.refund_reference ? `<div class="muted-text" style="font-size:0.76rem;">Ref: ${esc(r.refund_reference)}</div>` : ""}`
+                                : `<span class="muted-text">${esc(r.refund_status === "Not Required" ? "Unpaid (₹0)" : "—")}</span>`
+                            }
+                          </td>
+                          <td><span class="status-pill ${stCls}">${esc(r.status)}</span></td>
+                          <td>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">${actions || `<span class="muted-text">—</span>`}</div>
+                          </td>
+                        </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="7" style="text-align:center; padding:28px;" class="muted-text">No return, exchange, or refund requests yet.</td></tr>`
             }
           </tbody>
         </table>
@@ -1383,6 +1569,8 @@
             <option value="Paid" ${state.txnPayStatusFilter === "Paid" ? "selected" : ""}>Paid</option>
             <option value="Pending UPI" ${state.txnPayStatusFilter === "Pending UPI" ? "selected" : ""}>Pending UPI</option>
             <option value="Pending COD" ${state.txnPayStatusFilter === "Pending COD" ? "selected" : ""}>Pending COD</option>
+            <option value="Refund Initiated" ${state.txnPayStatusFilter === "Refund Initiated" ? "selected" : ""}>Refund Initiated</option>
+            <option value="Refunded" ${state.txnPayStatusFilter === "Refunded" ? "selected" : ""}>Refunded</option>
           </select>
           ${
             state.txnDateFrom || state.txnDateTo || state.txnMethodFilter !== "all" || state.txnPayStatusFilter !== "all" || state.txnQuery
@@ -1737,7 +1925,7 @@
       }
 
       const target = e.target.closest(
-        "[data-auth-tab], [data-sup-view], [data-jump-low-stock], [data-cat-filter], [data-ord-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item], [data-view-order-item], [data-print-order-item], [data-close-modal]"
+        "[data-auth-tab], [data-sup-view], [data-jump-low-stock], [data-cat-filter], [data-ord-filter], [data-ret-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item], [data-view-order-item], [data-print-order-item], [data-req-action], [data-open-refund-req], [data-open-refund-order], [data-close-modal]"
       );
       if (!target) return;
 
@@ -1770,6 +1958,38 @@
       if (target.dataset.ordFilter) {
         state.orderFilter = target.dataset.ordFilter;
         renderWorkspace();
+        return;
+      }
+      if (target.dataset.retFilter) {
+        state.returnsFilter = target.dataset.retFilter;
+        renderWorkspace();
+        return;
+      }
+      if (target.dataset.openRefundReq) {
+        const req = state.dashboard?.requests?.find((r) => r.id === Number(target.dataset.openRefundReq));
+        if (req) {
+          openRefundModal(req);
+          return;
+        }
+      }
+      if (target.dataset.openRefundOrder) {
+        const ord = state.dashboard?.orders?.find((o) => o.id === Number(target.dataset.openRefundOrder));
+        if (ord) openRefundModal(ord);
+        return;
+      }
+      if (target.dataset.reqAction) {
+        try {
+          const action = target.dataset.reqAction;
+          const reqId = Number(target.dataset.reqId);
+          await api(`/api/supplier/requests/${reqId}`, {
+            method: "PATCH",
+            body: { action },
+          });
+          toast(`Request updated (${action})!`);
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
         return;
       }
       if (target.dataset.viewOrderItem) {
@@ -2031,6 +2251,31 @@
           });
           closeModal();
           toast("Product updated!");
+          await bootstrap();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+
+      if (e.target.id === "sellerRefundForm") {
+        e.preventDefault();
+        const reqId = e.target.dataset.reqId;
+        const ordItemId = e.target.dataset.orderItemId;
+        const refVal = $("refundRefInput")?.value.trim() || "";
+        try {
+          if (reqId) {
+            await api(`/api/supplier/requests/${reqId}`, {
+              method: "PATCH",
+              body: { action: "refund", refund_reference: refVal },
+            });
+          } else if (ordItemId) {
+            await api(`/api/supplier/orders/${ordItemId}/refund`, {
+              method: "POST",
+              body: { refund_reference: refVal },
+            });
+          }
+          closeModal();
+          toast("Refund marked as completed!");
           await bootstrap();
         } catch (err) {
           toast(err.message, "error");

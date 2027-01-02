@@ -937,7 +937,12 @@ def _owner_sets(
     return set(wishlist_raw), followed_sellers
 
 
-def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
+def _serialize_order(
+    row: dict[str, Any],
+    *,
+    requests_list: list[dict[str, Any]] | None = None,
+    products_by_id: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     items = row.get("items") or []
     seller_buckets: dict[int, dict[str, Any]] = {}
     for it in items:
@@ -966,6 +971,69 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         if row["payment_method"] == "UPI"
         else (None, [])
     )
+    reqs = list(requests_list or [])
+    p_map = products_by_id or {}
+
+    def _item_variants(pid: int, cur_size: str, cur_color: str) -> tuple[list[str], list[str], int]:
+        prod = p_map.get(pid)
+        if not prod:
+            return ([cur_size] if cur_size else ["Free Size"]), ([cur_color] if cur_color else []), 0
+        sizes = _json_loads(prod.get("sizes_json"), [cur_size or "Free Size"])
+        colors = _json_loads(prod.get("colors_json"), [])
+        return sizes, colors, int(prod.get("stock") or 0)
+
+    serialized_items = []
+    for it in items:
+        pid = int(it["product_id"])
+        sizes, colors, cur_stock = _item_variants(pid, str(it["size"]), str(it["color"]))
+        serialized_items.append(
+            {
+                "id": int(it["id"]),
+                "product_id": pid,
+                "seller_id": int(it["seller_id"]),
+                "seller_shop_name": str(it.get("seller_shop_name") or it.get("seller_name") or ""),
+                "product_title": it["product_title"],
+                "product_code": it["product_code"],
+                "product_image": it["product_image"],
+                "size": it["size"],
+                "color": it["color"],
+                "return_type": it["return_type"],
+                "quantity": int(it["quantity"]),
+                "unit_price": int(it["unit_price"]),
+                "unit_mrp": int(it["unit_mrp"]),
+                "unit_effective_price": int(it["unit_effective_price"]),
+                "unit_resell_margin": int(it["unit_resell_margin"]),
+                "line_total": int(it["line_total"]),
+                "item_status": it["item_status"],
+                "available_sizes": sizes,
+                "available_colors": colors,
+                "product_stock": cur_stock,
+            }
+        )
+
+    # Derive clear refund status summary for buyer display
+    pay_status = str(row["payment_status"] or "")
+    refund_reqs = [r for r in reqs if r.get("refund_status") in ("Initiated", "Completed") or float(r.get("refund_amount") or 0) > 0]
+    if refund_reqs:
+        latest_ref = refund_reqs[0]
+        refund_info = {
+            "status": "Completed" if (pay_status == "Refunded" or latest_ref.get("refund_status") == "Completed") else "Initiated",
+            "amount": round(float(latest_ref.get("refund_amount") or total_payable_val), 2),
+            "upi_id": str(latest_ref.get("refund_upi_id") or ""),
+            "reference": str(latest_ref.get("refund_reference") or ""),
+            "updated_at": str(latest_ref.get("updated_at") or ""),
+        }
+    elif pay_status in ("Refund Initiated", "Refunded"):
+        refund_info = {
+            "status": "Completed" if pay_status == "Refunded" else "Initiated",
+            "amount": total_payable_val,
+            "upi_id": "",
+            "reference": "",
+            "updated_at": "",
+        }
+    else:
+        refund_info = None
+
     return {
         "id": int(row["id"]),
         "order_number": row["order_number"],
@@ -973,7 +1041,7 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "customer_phone": row["customer_phone"],
         "shipping_address": _json_loads(row["shipping_address_json"], {}),
         "payment_method": row["payment_method"],
-        "payment_status": row["payment_status"],
+        "payment_status": pay_status,
         "coupon_code": row["coupon_code"] or "",
         "subtotal": int(row["subtotal"]),
         "product_discount": int(row["product_discount"]),
@@ -991,29 +1059,126 @@ def _serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row["created_at"],
         "upi_payment": upi_payment,
         "upi_payments": upi_payments,
-        "items": [
-            {
-                "id": int(it["id"]),
-                "product_id": int(it["product_id"]),
-                "seller_id": int(it["seller_id"]),
-                "seller_shop_name": str(it.get("seller_shop_name") or it.get("seller_name") or ""),
-                "product_title": it["product_title"],
-                "product_code": it["product_code"],
-                "product_image": it["product_image"],
-                "size": it["size"],
-                "color": it["color"],
-                "return_type": it["return_type"],
-                "quantity": int(it["quantity"]),
-                "unit_price": int(it["unit_price"]),
-                "unit_mrp": int(it["unit_mrp"]),
-                "unit_effective_price": int(it["unit_effective_price"]),
-                "unit_resell_margin": int(it["unit_resell_margin"]),
-                "line_total": int(it["line_total"]),
-                "item_status": it["item_status"],
-            }
-            for it in items
-        ],
+        "requests": reqs,
+        "refund_info": refund_info,
+        "items": serialized_items,
     }
+
+
+def _hydrate_and_serialize_orders(store: MarketplaceStore, owner_key: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    pids = sorted(
+        {
+            int(it["product_id"])
+            for r in rows
+            for it in (r.get("items") or [])
+            if it.get("product_id") is not None
+        }
+    )
+    all_reqs, prods_by_id = _run_parallel(
+        store,
+        lambda: store.users_orders.list_order_requests_for_owner(owner_key),
+        lambda: store.catalog.get_products_by_ids(pids) if pids else {},
+    )
+    reqs_by_order: dict[int, list[dict[str, Any]]] = {}
+    for req in all_reqs:
+        reqs_by_order.setdefault(int(req["order_id"]), []).append(req)
+    return [
+        _serialize_order(
+            r,
+            requests_list=reqs_by_order.get(int(r["id"]), []),
+            products_by_id=prods_by_id,
+        )
+        for r in rows
+    ]
+
+
+def _serialize_single_order(store: MarketplaceStore, row: dict[str, Any], owner_key: str) -> dict[str, Any]:
+    pids = sorted({int(it["product_id"]) for it in (row.get("items") or []) if it.get("product_id") is not None})
+    all_reqs, prods_by_id = _run_parallel(
+        store,
+        lambda: store.users_orders.list_order_requests_for_owner(owner_key),
+        lambda: store.catalog.get_products_by_ids(pids) if pids else {},
+    )
+    oid = int(row["id"])
+    return _serialize_order(
+        row,
+        requests_list=[r for r in all_reqs if int(r["order_id"]) == oid],
+        products_by_id=prods_by_id,
+    )
+
+
+def _check_after_sales_window(order_row: dict[str, Any], item: dict[str, Any], existing_reqs: list[dict[str, Any]], action_label: str) -> None:
+    st = str(item.get("item_status") or "")
+    if st != "Delivered":
+        if st in ("Placed", "Packed"):
+            raise ApiError(400, f"Order has not shipped yet — please Cancel instead of {action_label}.")
+        if st == "Shipped":
+            raise ApiError(400, f"Order is currently Shipped. You can request a {action_label} after delivery.")
+        if st in ("Return Requested", "Return Approved", "Returned", "Exchange Requested", "Exchange Approved", "Exchanged"):
+            raise ApiError(400, f"An after-sales request ({st}) is already active for this item.")
+        raise ApiError(400, f"Only Delivered items can be requested for {action_label} (current status: {st}).")
+
+    item_id = int(item["id"])
+    for req in existing_reqs:
+        if req.get("order_item_id") == item_id and req.get("request_type") in ("return", "exchange") and req.get("status") != "Rejected":
+            raise ApiError(400, "A return or exchange request already exists for this item.")
+
+    steps = _json_loads(order_row.get("tracking_steps_json"), [])
+    deliv_time = next((s.get("time") for s in reversed(steps) if s.get("step") == "Delivered"), "")
+    ref_iso = str(deliv_time or order_row.get("created_at") or "")
+    if ref_iso:
+        try:
+            dt = datetime.fromisoformat(ref_iso.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - dt) > timedelta(days=7):
+                raise ApiError(400, "The 7-day return & exchange window has closed for this item.")
+        except ApiError:
+            raise
+        except ValueError:
+            pass
+
+
+def _serialize_supplier_request(
+    req: dict[str, Any],
+    orders_by_item: dict[int, dict[str, Any]],
+    orders_by_order: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    item_row = orders_by_item.get(int(req["order_item_id"])) if req.get("order_item_id") else None
+    order_row = item_row or orders_by_order.get(int(req["order_id"])) or {}
+    out = dict(req)
+    order_number = str(order_row.get("order_number") or "")
+    customer_name = str(order_row.get("customer_name") or "Customer")
+    out["order_number"] = order_number
+    out["customer_name"] = customer_name
+    out["customer_phone"] = str(order_row.get("customer_phone") or "")
+    out["shipping_city"] = str(order_row.get("shipping_city") or "")
+    out["payment_method"] = str(order_row.get("payment_method") or "")
+    out["payment_status"] = str(order_row.get("payment_status") or "")
+    out["product_title"] = str((item_row or {}).get("product_title") or "")
+    out["product_code"] = str((item_row or {}).get("product_code") or "")
+    out["product_image"] = str((item_row or {}).get("product_image") or "")
+    out["current_size"] = str((item_row or {}).get("size") or "")
+    out["current_color"] = str((item_row or {}).get("color") or "")
+    out["quantity"] = int((item_row or {}).get("quantity") or 1)
+    out["refund_qr"] = None
+    if out["refund_amount"] > 0 and out["refund_upi_id"] and out["refund_status"] == "Initiated":
+        uri = build_upi_uri(
+            upi_id=out["refund_upi_id"],
+            payee_name=customer_name,
+            amount=out["refund_amount"],
+            note=f"Refund {order_number} - TANVIR DRESSES",
+            txn_ref=f"REF-{order_number}",
+        )
+        out["refund_qr"] = {
+            "upi_id": out["refund_upi_id"],
+            "amount": out["refund_amount"],
+            "upi_uri": uri,
+            "qr_data_uri": qr_svg_data_uri(uri, scale=5, border=3),
+        }
+    return out
 
 
 def _serialize_supplier_order_row(r: dict[str, Any]) -> dict[str, Any]:
@@ -1654,7 +1819,7 @@ def _dispatch_api_request(
         # ------------------------------------------------------------------
         if method == "GET" and path == "/api/orders":
             rows = store.users_orders.list_orders_for_owner(owner_key)
-            return 200, {"orders": [_serialize_order(r) for r in rows]}, cookies_out
+            return 200, {"orders": _hydrate_and_serialize_orders(store, owner_key, rows)}, cookies_out
 
         if method == "POST" and path == "/api/orders":
             pay_method = str(payload.get("payment_method") or "COD").upper()
@@ -1817,7 +1982,7 @@ def _dispatch_api_request(
             row = store.users_orders.get_order(oid, owner_key=owner_key)
             if not row:
                 raise ApiError(404, "Order not found.")
-            return 200, {"order": _serialize_order(row)}, cookies_out
+            return 200, {"order": _serialize_single_order(store, row, owner_key)}, cookies_out
 
         order_cancel_match = re.fullmatch(r"/api/orders/(\d+)/cancel", path)
         if method == "POST" and order_cancel_match:
@@ -1825,20 +1990,227 @@ def _dispatch_api_request(
             row = store.users_orders.get_order(oid, owner_key=owner_key)
             if not row:
                 raise ApiError(404, "Order not found.")
-            if row["status"] in ("Shipped", "Delivered", "Cancelled"):
+            if row["status"] in ("Shipped", "Delivered", "Cancelled", "Return Requested", "Return Approved", "Returned", "Exchange Requested", "Exchange Approved", "Exchanged"):
                 raise ApiError(400, f"Order cannot be cancelled once it is {row['status']}.")
+
+            reason = _clean_str(payload.get("reason") or "Cancelled by customer", "Cancellation reason", required=False, max_len=160)
+            notes = _clean_str(payload.get("notes") or "", "Notes", required=False, max_len=400)
+            raw_refund_upi = payload.get("refund_upi_id")
+            refund_upi_id = _validate_upi_id(raw_refund_upi, required=False) if raw_refund_upi else ""
+            was_paid = row["payment_status"] == "Paid"
+            total_amt = round(float(row["total_payable"] or 0), 2)
 
             for it in row.get("items") or []:
                 store.catalog.adjust_product_stock(int(it["product_id"]), int(it["quantity"]))
 
+            now_iso = utc_iso()
+            next_pay_status = "Refund Initiated" if was_paid else "Cancelled"
+            refund_status = "Initiated" if was_paid else "Not Required"
+            refund_note = (
+                f"Refund of Rs. {total_amt:.2f} initiated" + (f" to {refund_upi_id}" if refund_upi_id else "")
+                if was_paid
+                else "No payment collected (no refund required)"
+            )
+
             tracking = _json_loads(row["tracking_steps_json"], [])
-            tracking.append({"step": "Cancelled", "time": utc_iso(), "note": "Cancelled by customer"})
+            tracking.append(
+                {
+                    "step": "Cancelled",
+                    "time": now_iso,
+                    "note": f"{reason} · {refund_note}",
+                }
+            )
             updated = store.users_orders.update_order(
                 oid,
-                {"status": "Cancelled", "tracking_steps_json": json.dumps(tracking)},
+                {
+                    "status": "Cancelled",
+                    "payment_status": next_pay_status,
+                    "tracking_steps_json": json.dumps(tracking),
+                },
                 sync_item_status="Cancelled",
             )
-            return 200, {"order": _serialize_order(updated or row)}, cookies_out
+
+            order_after = updated or row
+            items_by_seller: dict[int, list[dict[str, Any]]] = {}
+            for it in order_after.get("items") or []:
+                items_by_seller.setdefault(int(it["seller_id"]), []).append(it)
+            total_items_sum = sum(int(it.get("line_total") or 0) for it in order_after.get("items") or [])
+            num_sellers = max(1, len(items_by_seller))
+            for sid, sitems in items_by_seller.items():
+                if not was_paid:
+                    seller_ref_amt = 0.0
+                elif num_sellers == 1:
+                    seller_ref_amt = total_amt
+                else:
+                    seller_ref_amt = round(float(sum(int(x.get("line_total") or 0) for x in sitems)), 2)
+                store.users_orders.create_order_request(
+                    {
+                        "order_id": oid,
+                        "order_item_id": int(sitems[0]["id"]),
+                        "seller_id": sid,
+                        "owner_key": owner_key,
+                        "request_type": "cancel",
+                        "status": "Cancelled",
+                        "reason": reason,
+                        "notes": notes,
+                        "refund_amount": seller_ref_amt if (was_paid or total_items_sum == 0) else 0.0,
+                        "refund_upi_id": refund_upi_id,
+                        "refund_status": refund_status,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                )
+
+            order_for_mail = dict(order_after)
+            order_for_mail["_event_note"] = f"Reason: {reason}. {refund_note}."
+            _notify_order_sellers(store, order_for_mail, event="cancelled")
+            return 200, {"order": _serialize_single_order(store, order_after, owner_key)}, cookies_out
+
+        order_return_match = re.fullmatch(r"/api/orders/(\d+)/return", path)
+        if method == "POST" and order_return_match:
+            oid = int(order_return_match.group(1))
+            row = store.users_orders.get_order(oid, owner_key=owner_key)
+            if not row:
+                raise ApiError(404, "Order not found.")
+            order_items = row.get("items") or []
+            if not order_items:
+                raise ApiError(400, "No items found in this order.")
+
+            item_id = _require_int(payload.get("item_id") or order_items[0]["id"], "item_id", minimum=1)
+            item = next((it for it in order_items if int(it["id"]) == item_id), None)
+            if not item:
+                raise ApiError(404, "Order item not found.")
+
+            existing_reqs = store.users_orders.list_order_requests_for_owner(owner_key)
+            _check_after_sales_window(row, item, existing_reqs, "Return")
+
+            reason = _clean_str(payload.get("reason"), "Return reason", max_len=160)
+            notes = _clean_str(payload.get("notes") or "", "Notes", required=False, max_len=400)
+            if item.get("return_type") == "defect_only":
+                low_r = reason.lower()
+                if not any(tok in low_r for tok in ("defect", "damage", "wrong", "missing", "broken", "stain", "torn")):
+                    raise ApiError(
+                        400,
+                        "This item was bought under 'Wrong / Defect Only' returns. Select a Wrong, Damaged, or Defective reason.",
+                    )
+
+            refund_upi_id = _validate_upi_id(payload.get("refund_upi_id"), required=True)
+            refund_amount = round(float(item["line_total"]), 2)
+            now_iso = utc_iso()
+            tracking = _json_loads(row["tracking_steps_json"], [])
+            tracking.append(
+                {
+                    "step": "Return Requested",
+                    "time": now_iso,
+                    "note": f"Return requested for {item['product_title']} ({reason}) · Refund Rs. {refund_amount:.2f} to {refund_upi_id}",
+                }
+            )
+            store.users_orders.update_order_item_and_parent(
+                item_id,
+                oid,
+                "Return Requested",
+                {"status": "Return Requested", "tracking_steps_json": json.dumps(tracking)},
+            )
+            req_row = store.users_orders.create_order_request(
+                {
+                    "order_id": oid,
+                    "order_item_id": item_id,
+                    "seller_id": int(item["seller_id"]),
+                    "owner_key": owner_key,
+                    "request_type": "return",
+                    "status": "Requested",
+                    "reason": reason,
+                    "notes": notes,
+                    "refund_amount": refund_amount,
+                    "refund_upi_id": refund_upi_id,
+                    "refund_status": "Initiated",
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            updated_row = store.users_orders.get_order(oid, owner_key=owner_key) or row
+            order_for_mail = dict(updated_row)
+            order_for_mail["items"] = [item]
+            order_for_mail["_event_note"] = f"Reason: {reason}. Refund Rs. {refund_amount:.2f} -> {refund_upi_id}."
+            _notify_order_sellers(store, order_for_mail, event="return_requested")
+            return 200, {"order": _serialize_single_order(store, updated_row, owner_key), "request": req_row}, cookies_out
+
+        order_exchange_match = re.fullmatch(r"/api/orders/(\d+)/exchange", path)
+        if method == "POST" and order_exchange_match:
+            oid = int(order_exchange_match.group(1))
+            row = store.users_orders.get_order(oid, owner_key=owner_key)
+            if not row:
+                raise ApiError(404, "Order not found.")
+            order_items = row.get("items") or []
+            if not order_items:
+                raise ApiError(400, "No items found in this order.")
+
+            item_id = _require_int(payload.get("item_id") or order_items[0]["id"], "item_id", minimum=1)
+            item = next((it for it in order_items if int(it["id"]) == item_id), None)
+            if not item:
+                raise ApiError(404, "Order item not found.")
+
+            existing_reqs = store.users_orders.list_order_requests_for_owner(owner_key)
+            _check_after_sales_window(row, item, existing_reqs, "Exchange")
+
+            prod = store.catalog.get_product(int(item["product_id"]))
+            if not prod or int(prod.get("stock") or 0) <= 0:
+                raise ApiError(400, "Product is currently out of stock for exchange. Please use Return & Refund instead.")
+
+            avail_sizes = _json_loads(prod.get("sizes_json"), [item["size"]])
+            avail_colors = _json_loads(prod.get("colors_json"), [])
+            ex_size = _clean_str(payload.get("exchange_size") or item["size"], "New size", max_len=40)
+            ex_color = _clean_str(payload.get("exchange_color") or item["color"], "New color", required=False, max_len=40)
+            if avail_sizes and ex_size not in avail_sizes:
+                raise ApiError(400, f"Selected size '{ex_size}' is unavailable. Choose from: {', '.join(avail_sizes)}.")
+            if avail_colors and ex_color and ex_color not in avail_colors:
+                raise ApiError(400, f"Selected color '{ex_color}' is unavailable. Choose from: {', '.join(avail_colors)}.")
+
+            reason = _clean_str(payload.get("reason") or "Size / Color exchange", "Exchange reason", max_len=160)
+            notes = _clean_str(payload.get("notes") or "", "Notes", required=False, max_len=400)
+            if ex_size == item["size"] and ex_color == item["color"] and "defect" not in reason.lower() and "wrong" not in reason.lower():
+                raise ApiError(400, "Select a different size or color (or pick Wrong/Defective reason for replacement).")
+
+            now_iso = utc_iso()
+            variant_note = f"{ex_size}" + (f" / {ex_color}" if ex_color else "")
+            tracking = _json_loads(row["tracking_steps_json"], [])
+            tracking.append(
+                {
+                    "step": "Exchange Requested",
+                    "time": now_iso,
+                    "note": f"Exchange requested for {item['product_title']} -> {variant_note} ({reason})",
+                }
+            )
+            store.users_orders.update_order_item_and_parent(
+                item_id,
+                oid,
+                "Exchange Requested",
+                {"status": "Exchange Requested", "tracking_steps_json": json.dumps(tracking)},
+            )
+            req_row = store.users_orders.create_order_request(
+                {
+                    "order_id": oid,
+                    "order_item_id": item_id,
+                    "seller_id": int(item["seller_id"]),
+                    "owner_key": owner_key,
+                    "request_type": "exchange",
+                    "status": "Requested",
+                    "reason": reason,
+                    "notes": notes,
+                    "exchange_size": ex_size,
+                    "exchange_color": ex_color,
+                    "refund_amount": 0.0,
+                    "refund_status": "None",
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            updated_row = store.users_orders.get_order(oid, owner_key=owner_key) or row
+            order_for_mail = dict(updated_row)
+            order_for_mail["items"] = [item]
+            order_for_mail["_event_note"] = f"Requested replacement variant: {variant_note}. Reason: {reason}."
+            _notify_order_sellers(store, order_for_mail, event="exchange_requested")
+            return 200, {"order": _serialize_single_order(store, updated_row, owner_key), "request": req_row}, cookies_out
 
         order_confirm_match = re.fullmatch(r"/api/orders/(\d+)/confirm-payment", path)
         if method == "POST" and order_confirm_match:
@@ -1880,12 +2252,13 @@ def _dispatch_api_request(
                     "shop_followers": user["shop_followers"],
                     "upi_id": user.get("upi_id", ""),
                 }
-                prod_rows, order_rows, categories, email_logs = _run_parallel(
+                prod_rows, order_rows, categories, email_logs, req_rows = _run_parallel(
                     store,
                     lambda: store.catalog.list_seller_products(user["id"]),
                     lambda: store.users_orders.list_supplier_order_rows(user["id"]),
                     lambda: _get_categories_payload(store),
                     lambda: store.users_orders.list_email_logs(user["id"], limit=30),
+                    lambda: store.users_orders.list_order_requests_for_seller(user["id"]),
                 )
                 seller_threshold = int(
                     user.get("low_stock_threshold") if user.get("low_stock_threshold") is not None else LOW_STOCK_THRESHOLD
@@ -1896,11 +2269,31 @@ def _dispatch_api_request(
                 ]
 
                 seller_orders = [_serialize_supplier_order_row(r) for r in order_rows]
+                orders_by_item = {int(o["id"]): o for o in seller_orders}
+                orders_by_order = {int(o["order_id"]): o for o in seller_orders}
+                seller_requests = [
+                    _serialize_supplier_request(req, orders_by_item, orders_by_order)
+                    for req in req_rows
+                ]
 
-                non_cancelled = [it for it in seller_orders if it["item_status"] != "Cancelled"]
+                non_cancelled = [it for it in seller_orders if it["item_status"] not in ("Cancelled", "Returned")]
                 revenue = sum(it["line_total"] for it in non_cancelled)
                 pending = sum(
                     1 for it in seller_orders if it["item_status"] in ("Placed", "Packed", "Shipped")
+                )
+                pending_returns = sum(
+                    1 for r in seller_requests if r["request_type"] == "return" and r["status"] in ("Requested", "Approved")
+                )
+                pending_exchanges = sum(
+                    1 for r in seller_requests if r["request_type"] == "exchange" and r["status"] in ("Requested", "Approved")
+                )
+                pending_refund_amt = round(
+                    sum(float(r["refund_amount"] or 0) for r in seller_requests if r["refund_status"] == "Initiated"),
+                    2,
+                )
+                refunded_amt = round(
+                    sum(float(r["refund_amount"] or 0) for r in seller_requests if r["refund_status"] == "Completed"),
+                    2,
                 )
 
                 upi_preview_qr = None
@@ -1941,7 +2334,11 @@ def _dispatch_api_request(
                             "card_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_method"] == "CARD"),
                             "paid_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_status"] == "Paid"),
                             "pending_payment_revenue": sum(it["line_total"] for it in non_cancelled if it["payment_status"] != "Paid"),
-                            "cancelled_revenue": sum(it["line_total"] for it in seller_orders if it["item_status"] == "Cancelled"),
+                            "cancelled_revenue": sum(it["line_total"] for it in seller_orders if it["item_status"] in ("Cancelled", "Returned")),
+                            "pending_returns_count": pending_returns,
+                            "pending_exchanges_count": pending_exchanges,
+                            "pending_refund_amount": pending_refund_amt,
+                            "refunded_revenue": refunded_amt,
                         },
                         "seller": user,
                         "email_delivery": {
@@ -1950,6 +2347,7 @@ def _dispatch_api_request(
                             "recipient_email": user.get("email") or "",
                         },
                         "email_logs": email_logs,
+                        "requests": seller_requests,
                         "categories": categories,
                         "upi_preview_qr": upi_preview_qr,
                         "products": products,
@@ -2256,5 +2654,147 @@ def _dispatch_api_request(
                     order_fields["payment_status"] = "Paid"
                 store.users_orders.update_order_item_and_parent(item_id, int(item["order_id"]), new_status, order_fields)
                 return 200, {"item_status": new_status, "order_id": int(item["order_id"])}, cookies_out
+
+            sup_req_match = re.fullmatch(r"/api/supplier/requests/(\d+)", path)
+            if method == "PATCH" and sup_req_match:
+                req_id = int(sup_req_match.group(1))
+                req = store.users_orders.get_order_request_for_seller(req_id, user["id"])
+                if not req:
+                    raise ApiError(404, "Order request not found for this seller.")
+                action = str(payload.get("action") or "").strip().lower()
+                if action not in ("approve", "reject", "complete", "refund"):
+                    raise ApiError(400, "Action must be one of: approve, reject, complete, refund.")
+
+                item_id = int(req["order_item_id"] or 0)
+                item = store.users_orders.get_order_item_for_seller(item_id, user["id"]) if item_id else None
+                if not item:
+                    raise ApiError(404, "Associated order item not found.")
+
+                oid = int(req["order_id"])
+                now_iso = utc_iso()
+                tracking = _json_loads(item["tracking_steps_json"], [])
+                rtype = req["request_type"]
+                seller_label = user["shop_name"] or user["name"]
+
+                if action == "approve":
+                    if rtype not in ("return", "exchange"):
+                        raise ApiError(400, "Only Return and Exchange requests can be approved.")
+                    new_item_status = "Return Approved" if rtype == "return" else "Exchange Approved"
+                    tracking.append({"step": new_item_status, "time": now_iso, "note": f"{new_item_status} by {seller_label}"})
+                    store.users_orders.update_order_item_and_parent(
+                        item_id, oid, new_item_status, {"status": new_item_status, "tracking_steps_json": json.dumps(tracking)}
+                    )
+                    updated_req = store.users_orders.update_order_request(req_id, {"status": "Approved"})
+                    return 200, {"request": updated_req, "item_status": new_item_status}, cookies_out
+
+                if action == "reject":
+                    if rtype not in ("return", "exchange"):
+                        raise ApiError(400, "Only Return and Exchange requests can be rejected.")
+                    rej_note = _clean_str(payload.get("reason") or "Request declined by seller", "Rejection note", required=False, max_len=200)
+                    tracking.append({"step": f"{rtype.title()} Rejected", "time": now_iso, "note": rej_note})
+                    store.users_orders.update_order_item_and_parent(
+                        item_id, oid, "Delivered", {"status": "Delivered", "tracking_steps_json": json.dumps(tracking)}
+                    )
+                    updated_req = store.users_orders.update_order_request(
+                        req_id, {"status": "Rejected", "refund_status": "Cancelled", "notes": rej_note}
+                    )
+                    return 200, {"request": updated_req, "item_status": "Delivered"}, cookies_out
+
+                if action == "complete":
+                    if rtype == "return":
+                        if req["status"] != "Completed":
+                            store.catalog.adjust_product_stock(int(item["product_id"]), int(item["quantity"]))
+                        tracking.append({"step": "Returned", "time": now_iso, "note": f"Returned item received by {seller_label}; stock restored"})
+                        store.users_orders.update_order_item_and_parent(
+                            item_id, oid, "Returned", {"status": "Returned", "tracking_steps_json": json.dumps(tracking)}
+                        )
+                        updated_req = store.users_orders.update_order_request(req_id, {"status": "Completed"})
+                        return 200, {"request": updated_req, "item_status": "Returned"}, cookies_out
+
+                    if rtype == "exchange":
+                        ex_size = req["exchange_size"] or item["size"]
+                        ex_color = req["exchange_color"] or item["color"]
+                        tracking.append(
+                            {
+                                "step": "Exchanged",
+                                "time": now_iso,
+                                "note": f"Replacement ({ex_size}" + (f" / {ex_color}" if ex_color else "") + f") dispatched by {seller_label}",
+                            }
+                        )
+                        store.users_orders.update_order_item_and_parent(
+                            item_id,
+                            oid,
+                            "Exchanged",
+                            {"status": "Exchanged", "tracking_steps_json": json.dumps(tracking)},
+                            item_fields={"size": ex_size, "color": ex_color},
+                        )
+                        updated_req = store.users_orders.update_order_request(req_id, {"status": "Completed"})
+                        return 200, {"request": updated_req, "item_status": "Exchanged"}, cookies_out
+
+                    raise ApiError(400, "Cancel requests do not have a complete action; use refund if prepaid.")
+
+                # action == "refund"
+                if req["refund_status"] not in ("Initiated",):
+                    raise ApiError(400, "No pending refund is active for this request.")
+                ref_code = _clean_str(payload.get("refund_reference") or f"UPI-{secrets.token_hex(4).upper()}", "Refund reference", required=False, max_len=60)
+                if rtype == "return" and req["status"] != "Completed":
+                    store.catalog.adjust_product_stock(int(item["product_id"]), int(item["quantity"]))
+                    new_item_st = "Returned"
+                    new_ord_st = "Returned"
+                else:
+                    new_item_st = item["item_status"]
+                    new_ord_st = item["order_status"]
+                tracking.append(
+                    {
+                        "step": "Refund Completed",
+                        "time": now_iso,
+                        "note": f"Refund of Rs. {float(req['refund_amount'] or 0):.2f} sent (Ref: {ref_code})",
+                    }
+                )
+                store.users_orders.update_order_item_and_parent(
+                    item_id,
+                    oid,
+                    new_item_st,
+                    {
+                        "status": new_ord_st,
+                        "payment_status": "Refunded",
+                        "tracking_steps_json": json.dumps(tracking),
+                    },
+                )
+                updated_req = store.users_orders.update_order_request(
+                    req_id,
+                    {
+                        "status": "Completed" if rtype == "return" else req["status"],
+                        "refund_status": "Completed",
+                        "refund_reference": ref_code,
+                    },
+                )
+                return 200, {"request": updated_req, "payment_status": "Refunded"}, cookies_out
+
+            sup_ord_refund_match = re.fullmatch(r"/api/supplier/orders/(\d+)/refund", path)
+            if method == "POST" and sup_ord_refund_match:
+                item_id = int(sup_ord_refund_match.group(1))
+                item = store.users_orders.get_order_item_for_seller(item_id, user["id"])
+                if not item:
+                    raise ApiError(404, "Order item not found for this supplier.")
+                if item.get("payment_status") != "Refund Initiated":
+                    raise ApiError(400, "Order is not awaiting a refund.")
+                ref_code = _clean_str(payload.get("refund_reference") or f"UPI-{secrets.token_hex(4).upper()}", "Refund reference", required=False, max_len=60)
+                now_iso = utc_iso()
+                tracking = _json_loads(item["tracking_steps_json"], [])
+                tracking.append({"step": "Refund Completed", "time": now_iso, "note": f"Refund sent by seller (Ref: {ref_code})"})
+                store.users_orders.update_order_item_and_parent(
+                    item_id,
+                    int(item["order_id"]),
+                    item["item_status"],
+                    {"payment_status": "Refunded", "tracking_steps_json": json.dumps(tracking)},
+                )
+                for req in store.users_orders.list_order_requests_for_seller(user["id"]):
+                    if int(req["order_id"]) == int(item["order_id"]) and req["refund_status"] == "Initiated":
+                        store.users_orders.update_order_request(
+                            int(req["id"]),
+                            {"refund_status": "Completed", "refund_reference": ref_code},
+                        )
+                return 200, {"payment_status": "Refunded", "refund_reference": ref_code}, cookies_out
 
         raise ApiError(404, f"Endpoint not found: {method} {path}")

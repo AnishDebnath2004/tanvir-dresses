@@ -929,7 +929,10 @@ code {
 
 .status-pill.Paid,
 .status-pill.InStock,
-.status-pill.sent {
+.status-pill.sent,
+.status-pill.Exchanged,
+.status-pill.Refunded,
+.status-pill.Completed {
   background: var(--green-soft);
   color: var(--green);
 }
@@ -938,13 +941,23 @@ code {
 .status-pill.PendingCOD,
 .status-pill.LowStock,
 .status-pill.skipped_unconfigured,
-.status-pill.no_seller_email {
+.status-pill.no_seller_email,
+.status-pill.Requested,
+.status-pill.Approved,
+.status-pill.ReturnRequested,
+.status-pill.ReturnApproved,
+.status-pill.ExchangeRequested,
+.status-pill.ExchangeApproved,
+.status-pill.RefundInitiated,
+.status-pill.Initiated {
   background: var(--amber-soft);
   color: var(--amber);
 }
 
 .status-pill.OutOfStock,
-.status-pill.failed {
+.status-pill.failed,
+.status-pill.Rejected,
+.status-pill.Returned {
   background: var(--red-soft);
   color: var(--red);
 }

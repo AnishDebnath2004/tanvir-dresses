@@ -230,6 +230,28 @@ def _normalize_email_log_row(row: Any) -> dict[str, Any]:
     return d
 
 
+def _normalize_order_request_row(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["id"] = int(d["id"])
+    d["order_id"] = int(d["order_id"])
+    d["order_item_id"] = int(d["order_item_id"]) if d.get("order_item_id") is not None else None
+    d["seller_id"] = int(d["seller_id"])
+    d["owner_key"] = str(d.get("owner_key") or "")
+    d["request_type"] = str(d.get("request_type") or "")
+    d["status"] = str(d.get("status") or "Requested")
+    d["reason"] = str(d.get("reason") or "")
+    d["notes"] = str(d.get("notes") or "")
+    d["exchange_size"] = str(d.get("exchange_size") or "")
+    d["exchange_color"] = str(d.get("exchange_color") or "")
+    d["refund_amount"] = round(float(d.get("refund_amount") or 0), 2)
+    d["refund_upi_id"] = str(d.get("refund_upi_id") or "")
+    d["refund_reference"] = str(d.get("refund_reference") or "")
+    d["refund_status"] = str(d.get("refund_status") or "None")
+    d["created_at"] = str(d.get("created_at") or "")
+    d["updated_at"] = str(d.get("updated_at") or d["created_at"])
+    return d
+
+
 def _acquire_http_conn(scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
     key = (scheme, host, port)
     now = time.monotonic()
@@ -720,6 +742,16 @@ class SupabaseUserOrderStore:
             self._q_eq("owner_key", guest_key),
             payload={"owner_key": user_key, "user_id": int(user_id)},
         )
+        try:
+            self._request(
+                "PATCH",
+                "order_requests",
+                self._q_eq("owner_key", guest_key),
+                payload={"owner_key": user_key},
+            )
+        except BackendError as exc:
+            if exc.status != 503:
+                raise
 
     # -- Addresses --
 
@@ -1035,11 +1067,17 @@ class SupabaseUserOrderStore:
             return None
         it = _normalize_order_item_row(item_rows[0])
         parent = self._request(
-            "GET", "orders", f"select=status,tracking_steps_json&{self._q_eq('id', it['order_id'])}&limit=1"
+            "GET",
+            "orders",
+            f"select=status,order_number,payment_method,payment_status,total_payable,tracking_steps_json&{self._q_eq('id', it['order_id'])}&limit=1",
         )
         if not parent:
             return None
         it["order_status"] = parent[0]["status"]
+        it["order_number"] = parent[0].get("order_number", "")
+        it["payment_method"] = parent[0].get("payment_method", "")
+        it["payment_status"] = parent[0].get("payment_status", "")
+        it["total_payable"] = round(float(parent[0].get("total_payable") or 0), 2)
         it["tracking_steps_json"] = parent[0]["tracking_steps_json"]
         return it
 
@@ -1049,12 +1087,17 @@ class SupabaseUserOrderStore:
         order_id: int,
         item_status: str,
         order_fields: dict[str, Any],
+        *,
+        item_fields: dict[str, Any] | None = None,
     ) -> None:
+        item_payload = {"item_status": item_status}
+        if item_fields:
+            item_payload.update(item_fields)
         self._request(
             "PATCH",
             "order_items",
             self._q_eq("id", int(item_id)),
-            payload={"item_status": item_status},
+            payload=item_payload,
         )
         if order_fields:
             self._request(
@@ -1100,6 +1143,92 @@ class SupabaseUserOrderStore:
         except BackendError as exc:
             if exc.status == 503:
                 return []
+            raise
+
+    # -- Order Requests (Cancel / Return / Exchange / Refund) --
+
+    def create_order_request(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        now = str(data.get("created_at") or _utc_iso())
+        payload = {
+            "order_id": int(data["order_id"]),
+            "order_item_id": int(data["order_item_id"]) if data.get("order_item_id") is not None else None,
+            "seller_id": int(data["seller_id"]),
+            "owner_key": str(data["owner_key"]),
+            "request_type": str(data["request_type"]),
+            "status": str(data.get("status") or "Requested"),
+            "reason": str(data.get("reason") or "")[:200],
+            "notes": str(data.get("notes") or "")[:500],
+            "exchange_size": str(data.get("exchange_size") or ""),
+            "exchange_color": str(data.get("exchange_color") or ""),
+            "refund_amount": round(float(data.get("refund_amount") or 0), 2),
+            "refund_upi_id": str(data.get("refund_upi_id") or ""),
+            "refund_reference": str(data.get("refund_reference") or ""),
+            "refund_status": str(data.get("refund_status") or "None"),
+            "created_at": now,
+            "updated_at": str(data.get("updated_at") or now),
+        }
+        try:
+            rows = self._request("POST", "order_requests", payload=payload, prefer="return=representation")
+            return _normalize_order_request_row(rows[0]) if rows else None
+        except BackendError as exc:
+            if exc.status == 503:
+                _log_warn("Supabase order_requests table missing; run latest supabase_schema.sql.")
+                return None
+            raise
+
+    def list_order_requests_for_owner(self, owner_key: str) -> list[dict[str, Any]]:
+        try:
+            rows = self._request(
+                "GET",
+                "order_requests",
+                f"select=*&{self._q_eq('owner_key', owner_key)}&order=id.desc",
+            ) or []
+            return [_normalize_order_request_row(r) for r in rows]
+        except BackendError as exc:
+            if exc.status == 503:
+                return []
+            raise
+
+    def list_order_requests_for_seller(self, seller_id: int) -> list[dict[str, Any]]:
+        try:
+            rows = self._request(
+                "GET",
+                "order_requests",
+                f"select=*&{self._q_eq('seller_id', int(seller_id))}&order=id.desc",
+            ) or []
+            return [_normalize_order_request_row(r) for r in rows]
+        except BackendError as exc:
+            if exc.status == 503:
+                return []
+            raise
+
+    def get_order_request_for_seller(self, req_id: int, seller_id: int) -> dict[str, Any] | None:
+        try:
+            rows = self._request(
+                "GET",
+                "order_requests",
+                f"select=*&{self._q_eq('id', int(req_id))}&{self._q_eq('seller_id', int(seller_id))}&limit=1",
+            )
+            return _normalize_order_request_row(rows[0]) if rows else None
+        except BackendError as exc:
+            if exc.status == 503:
+                return None
+            raise
+
+    def update_order_request(self, req_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        payload = {**fields, "updated_at": _utc_iso()}
+        try:
+            rows = self._request(
+                "PATCH",
+                "order_requests",
+                self._q_eq("id", int(req_id)),
+                payload=payload,
+                prefer="return=representation",
+            )
+            return _normalize_order_request_row(rows[0]) if rows else None
+        except BackendError as exc:
+            if exc.status == 503:
+                return None
             raise
 
 
@@ -1283,6 +1412,10 @@ class SqliteUserOrderStore:
         self.conn.execute(
             "UPDATE orders SET owner_key = ?, user_id = ? WHERE owner_key = ?",
             (user_key, int(user_id), guest_key),
+        )
+        self.conn.execute(
+            "UPDATE order_requests SET owner_key = ? WHERE owner_key = ?",
+            (user_key, guest_key),
         )
 
     def list_addresses(self, owner_key: str) -> list[dict[str, Any]]:
@@ -1553,7 +1686,8 @@ class SqliteUserOrderStore:
     def get_order_item_for_seller(self, item_id: int, seller_id: int) -> dict[str, Any] | None:
         row = self.conn.execute(
             """
-            SELECT oi.*, o.status AS order_status, o.tracking_steps_json
+            SELECT oi.*, o.status AS order_status, o.order_number, o.payment_method,
+                   o.payment_status, o.total_payable, o.tracking_steps_json
             FROM order_items oi
             JOIN orders o ON o.id = oi.order_id
             WHERE oi.id = ? AND oi.seller_id = ?
@@ -1568,8 +1702,17 @@ class SqliteUserOrderStore:
         order_id: int,
         item_status: str,
         order_fields: dict[str, Any],
+        *,
+        item_fields: dict[str, Any] | None = None,
     ) -> None:
-        self.conn.execute("UPDATE order_items SET item_status = ? WHERE id = ?", (item_status, int(item_id)))
+        item_payload = {"item_status": item_status}
+        if item_fields:
+            item_payload.update(item_fields)
+        item_cols = ", ".join(f"{k} = ?" for k in item_payload)
+        self.conn.execute(
+            f"UPDATE order_items SET {item_cols} WHERE id = ?",
+            [*item_payload.values(), int(item_id)],
+        )
         if order_fields:
             cols = ", ".join(f"{k} = ?" for k in order_fields)
             self.conn.execute(
@@ -1608,6 +1751,69 @@ class SqliteUserOrderStore:
             (int(seller_id), lim),
         ).fetchall()
         return [_normalize_email_log_row(r) for r in rows]
+
+    def create_order_request(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = str(data.get("created_at") or _utc_iso())
+        cur = self.conn.execute(
+            """
+            INSERT INTO order_requests (
+                order_id, order_item_id, seller_id, owner_key, request_type, status,
+                reason, notes, exchange_size, exchange_color,
+                refund_amount, refund_upi_id, refund_reference, refund_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(data["order_id"]),
+                int(data["order_item_id"]) if data.get("order_item_id") is not None else None,
+                int(data["seller_id"]),
+                str(data["owner_key"]),
+                str(data["request_type"]),
+                str(data.get("status") or "Requested"),
+                str(data.get("reason") or "")[:200],
+                str(data.get("notes") or "")[:500],
+                str(data.get("exchange_size") or ""),
+                str(data.get("exchange_color") or ""),
+                round(float(data.get("refund_amount") or 0), 2),
+                str(data.get("refund_upi_id") or ""),
+                str(data.get("refund_reference") or ""),
+                str(data.get("refund_status") or "None"),
+                now,
+                str(data.get("updated_at") or now),
+            ),
+        )
+        row = self.conn.execute("SELECT * FROM order_requests WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _normalize_order_request_row(row)
+
+    def list_order_requests_for_owner(self, owner_key: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM order_requests WHERE owner_key = ? ORDER BY id DESC",
+            (owner_key,),
+        ).fetchall()
+        return [_normalize_order_request_row(r) for r in rows]
+
+    def list_order_requests_for_seller(self, seller_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM order_requests WHERE seller_id = ? ORDER BY id DESC",
+            (int(seller_id),),
+        ).fetchall()
+        return [_normalize_order_request_row(r) for r in rows]
+
+    def get_order_request_for_seller(self, req_id: int, seller_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM order_requests WHERE id = ? AND seller_id = ?",
+            (int(req_id), int(seller_id)),
+        ).fetchone()
+        return _normalize_order_request_row(row) if row else None
+
+    def update_order_request(self, req_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        payload = {**fields, "updated_at": _utc_iso()}
+        cols = ", ".join(f"{k} = ?" for k in payload)
+        self.conn.execute(
+            f"UPDATE order_requests SET {cols} WHERE id = ?",
+            [*payload.values(), int(req_id)],
+        )
+        row = self.conn.execute("SELECT * FROM order_requests WHERE id = ?", (int(req_id),)).fetchone()
+        return _normalize_order_request_row(row) if row else None
 
 
 # ---------------------------------------------------------------------------
