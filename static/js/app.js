@@ -33,6 +33,7 @@
       size: "",
       color: "",
       returnType: "all",
+      activeImageIndex: 0,
     },
   };
 
@@ -321,11 +322,13 @@
   function renderProductCard(p) {
     const wish = state.wishlistIds.has(p.id);
     const outOfStock = p.stock <= 0;
+    const photoCount = Array.isArray(p.images) ? p.images.length : 1;
     return `
       <article class="product-card" data-product-id="${p.id}">
         <div class="product-thumb-wrap" data-open-product="${p.id}">
           <img src="${esc(p.images[0])}" alt="${esc(p.title)}" loading="lazy" />
           ${p.m_trusted ? `<span class="trusted-badge">✔ TD-Trusted</span>` : ""}
+          ${photoCount > 1 ? `<span class="photo-count-badge">📷 ${photoCount}</span>` : ""}
           <button type="button" class="wishlist-heart-btn ${wish ? "active" : ""}" data-toggle-wish="${p.id}" aria-label="Save to wishlist">
             ${wish ? "♥" : "♡"}
           </button>
@@ -427,6 +430,7 @@
         returnType: "all",
         resellEnabled: false,
         resellMargin: 80,
+        activeImageIndex: 0,
       };
       showView("viewProduct");
       renderProductDetail();
@@ -436,8 +440,23 @@
     }
   }
 
+  function setDetailGalleryIndex(nextIdx) {
+    const imgs = state.detail?.data?.product?.images;
+    if (!Array.isArray(imgs) || !imgs.length) return;
+    const len = imgs.length;
+    const idx = ((Number(nextIdx) || 0) % len + len) % len;
+    state.detail.activeImageIndex = idx;
+    const mainImg = $("detailMainImg");
+    if (mainImg) mainImg.src = imgs[idx];
+    const counter = $("detailPhotoCounter");
+    if (counter) counter.textContent = `${idx + 1} / ${len}`;
+    document.querySelectorAll("#detailThumbsRow .detail-thumb-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.pickImage) === idx);
+    });
+  }
+
   function renderProductDetail() {
-    const { data, size, color, resellEnabled, resellMargin } = state.detail;
+    const { data, size, color, resellEnabled, resellMargin, activeImageIndex } = state.detail;
     const p = data.product;
     const reviews = data.reviews || [];
     const breakdown = data.rating_breakdown || {};
@@ -445,6 +464,8 @@
     const wish = state.wishlistIds.has(p.id);
     const activePrice = p.price;
     const totalReviews = Math.max(1, reviews.length);
+    const galleryImages = Array.isArray(p.images) && p.images.length ? p.images : ["/api/placeholder/product-default.svg"];
+    const imgIdx = Math.max(0, Math.min(Number(activeImageIndex || 0), galleryImages.length - 1));
 
     $("productDetailContainer").innerHTML = `
       <div class="breadcrumb">
@@ -457,8 +478,29 @@
       <div class="detail-grid">
         <div class="detail-gallery-card">
           <div class="detail-image-box">
-            <img src="${esc(p.images[0])}" alt="${esc(p.title)}" />
+            <img src="${esc(galleryImages[imgIdx])}" alt="${esc(p.title)}" id="detailMainImg" />
+            ${
+              galleryImages.length > 1
+                ? `<button type="button" class="gallery-nav-btn prev" data-step-image="-1" aria-label="Previous photo">‹</button>
+                   <button type="button" class="gallery-nav-btn next" data-step-image="1" aria-label="Next photo">›</button>
+                   <span class="gallery-counter-pill" id="detailPhotoCounter">${imgIdx + 1} / ${galleryImages.length}</span>`
+                : ""
+            }
           </div>
+          ${
+            galleryImages.length > 1
+              ? `<div class="detail-thumbs-row" id="detailThumbsRow">
+                  ${galleryImages
+                    .map(
+                      (src, idx) => `
+                        <button type="button" class="detail-thumb-btn ${idx === imgIdx ? "active" : ""}" data-pick-image="${idx}" aria-label="View photo ${idx + 1}">
+                          <img src="${esc(src)}" alt="" />
+                        </button>`
+                    )
+                    .join("")}
+                </div>`
+              : ""
+          }
           <div class="detail-cta-pair">
             <button type="button" class="btn btn-outline btn-lg" id="detailAddCartBtn" ${p.stock <= 0 ? "disabled" : ""}>
               🛍️ ${p.stock <= 0 ? "Out of Stock" : "Add to Bag"}
@@ -1632,7 +1674,7 @@
 
     // Delegated clicks across the app
     document.addEventListener("click", async (e) => {
-      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-cancel-order], [data-return-item], [data-exchange-item], [data-pay-order], [data-view-bill], [data-copy-upi], [data-auth-tab], [data-close-modal]");
+      const target = e.target.closest("[data-cat], [data-subcat], [data-min], [data-rating], [data-discount], [data-clear-chip], [data-open-product], [data-toggle-wish], [data-quick-add], [data-nav], [data-return-type], [data-pick-size], [data-pick-color], [data-pick-image], [data-step-image], [data-helpful-review], [data-remove-cart], [data-cart-qty], [data-toggle-cart-return], [data-cancel-order], [data-return-item], [data-exchange-item], [data-pay-order], [data-view-bill], [data-copy-upi], [data-auth-tab], [data-close-modal]");
 
       if (target?.dataset.closeModal) {
         closeModal();
@@ -1885,6 +1927,14 @@
       if (target.dataset.pickColor) {
         state.detail.color = target.dataset.pickColor;
         renderProductDetail();
+        return;
+      }
+      if (target.dataset.pickImage !== undefined) {
+        setDetailGalleryIndex(Number(target.dataset.pickImage));
+        return;
+      }
+      if (target.dataset.stepImage !== undefined) {
+        setDetailGalleryIndex(Number(state.detail.activeImageIndex || 0) + Number(target.dataset.stepImage));
         return;
       }
       if (target.dataset.helpfulReview) {

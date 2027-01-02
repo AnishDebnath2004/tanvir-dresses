@@ -671,6 +671,18 @@ code {
   font-weight: 700;
 }
 
+.photo-count-badge {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  background: rgba(24, 17, 20, 0.74);
+  color: #fff;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
 .wishlist-heart-btn {
   position: absolute;
   top: 10px;
@@ -808,17 +820,89 @@ code {
 }
 
 .detail-image-box {
+  position: relative;
   aspect-ratio: 4 / 5;
   border-radius: var(--radius-md);
   overflow: hidden;
   background: #f6f6fb;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .detail-image-box img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
+}
+
+.gallery-nav-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--brand-dark);
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  box-shadow: var(--shadow-sm);
+}
+
+.gallery-nav-btn.prev {
+  left: 10px;
+}
+
+.gallery-nav-btn.next {
+  right: 10px;
+}
+
+.gallery-counter-pill {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  background: rgba(24, 17, 20, 0.72);
+  color: #fff;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.detail-thumbs-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  margin-bottom: 14px;
+}
+
+.detail-thumb-btn {
+  flex: 0 0 58px;
+  height: 68px;
+  padding: 0;
+  border: 2px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #f6f6fb;
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.15s;
+}
+
+.detail-thumb-btn.active {
+  border-color: var(--brand);
+  transform: translateY(-1px);
+}
+
+.detail-thumb-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .detail-cta-pair {

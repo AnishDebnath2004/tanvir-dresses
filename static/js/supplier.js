@@ -17,8 +17,12 @@
     txnDateFrom: "",
     txnDateTo: "",
     txnQuery: "",
-    pendingUpload: null,
+    pendingUploads: [],
+    productDraftImages: { np: [], ep: [] },
   };
+
+  const DEFAULT_PRODUCT_PLACEHOLDER = "/api/placeholder/product-default.svg";
+  const MAX_PRODUCT_IMAGES = 10;
 
   const $ = (id) => document.getElementById(id);
 
@@ -1208,7 +1212,7 @@
                             <img src="${esc(p.images[0])}" alt="" />
                             <div>
                               <strong style="font-size:0.88rem;">${esc(p.title)}</strong>
-                              <div class="muted-text">${esc(p.code)} · <span class="status-pill ${st.css}">${esc(st.label)}</span> · ${inr(p.price)}</div>
+                              <div class="muted-text">${esc(p.code)} · <span class="status-pill ${st.css}">${esc(st.label)}</span> · ${inr(p.price)}${p.images && p.images.length > 1 ? ` · 📷 ${p.images.length}` : ""}</div>
                             </div>
                           </div>
                           <button type="button" class="btn btn-sm btn-secondary" data-edit-sup-prod="${p.id}">Edit</button>
@@ -1292,7 +1296,10 @@
                           <td>
                             <div class="prod-cell">
                               <img src="${esc(p.images[0])}" alt="" />
-                              <div><strong>${esc(p.title)}</strong><div class="muted-text">${esc(p.code)} · ${esc(p.subcategory)}</div></div>
+                              <div>
+                                <strong>${esc(p.title)}</strong>
+                                <div class="muted-text">${esc(p.code)} · ${esc(p.subcategory)}${p.images && p.images.length > 1 ? ` · <span class="photo-count-pill">📷 ${p.images.length} photos</span>` : ""}</div>
+                              </div>
                             </div>
                           </td>
                           <td>${esc(p.category_slug)}</td>
@@ -1652,17 +1659,119 @@
       .join("");
   }
 
-  function renderImageUploadField(prefix, currentUrl = "/api/placeholder/product-default.svg") {
-    const safeUrl = currentUrl || "/api/placeholder/product-default.svg";
+  function initDraftImages(prefix, rawImages) {
+    const arr = Array.isArray(rawImages)
+      ? rawImages
+      : rawImages
+        ? [String(rawImages)]
+        : [];
+    const cleaned = [];
+    arr.forEach((u) => {
+      const s = String(u || "").trim();
+      if (s && s !== DEFAULT_PRODUCT_PLACEHOLDER && !cleaned.includes(s)) {
+        cleaned.push(s);
+      }
+    });
+    state.productDraftImages[prefix] = cleaned.slice(0, MAX_PRODUCT_IMAGES);
+    return state.productDraftImages[prefix];
+  }
+
+  function addDraftImageUrl(prefix, url) {
+    const list = state.productDraftImages[prefix] || (state.productDraftImages[prefix] = []);
+    const s = String(url || "").trim();
+    if (!s || s === DEFAULT_PRODUCT_PLACEHOLDER) return false;
+    if (list.includes(s)) return false;
+    if (list.length >= MAX_PRODUCT_IMAGES) return false;
+    list.push(s);
+    return true;
+  }
+
+  function refreshDraftImagesGrid(prefix) {
+    const grid = $(`${prefix}ImagesGrid`);
+    const countBadge = $(`${prefix}PhotoCount`);
+    const list = state.productDraftImages[prefix] || [];
+    if (countBadge) {
+      countBadge.textContent = `${list.length}/${MAX_PRODUCT_IMAGES} added`;
+    }
+    if (!grid) return;
+    if (!list.length) {
+      grid.innerHTML = `
+        <div class="multi-photo-empty">
+          <img src="${esc(DEFAULT_PRODUCT_PLACEHOLDER)}" alt="Default preview" />
+          <div>
+            <strong>No photos uploaded yet</strong>
+            <div class="muted-text" style="font-size:0.78rem;">Select up to ${MAX_PRODUCT_IMAGES} photos above (select multiple at once, or add more anytime).</div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+    grid.innerHTML = list
+      .map(
+        (url, idx) => `
+          <div class="multi-photo-card ${idx === 0 ? "is-cover" : ""}">
+            <img src="${esc(url)}" alt="Product photo ${idx + 1}" />
+            <span class="multi-photo-badge">${idx === 0 ? "Cover #1" : `#${idx + 1}`}</span>
+            <div class="multi-photo-actions">
+              ${
+                idx > 0
+                  ? `<button type="button" class="photo-mini-btn" data-set-cover-img="${prefix}" data-img-idx="${idx}" title="Make Cover Photo">★ Cover</button>`
+                  : `<span class="photo-cover-tag">Main</span>`
+              }
+              <button type="button" class="photo-mini-btn danger" data-remove-draft-img="${prefix}" data-img-idx="${idx}" title="Remove photo">✕</button>
+            </div>
+          </div>
+        `
+      )
+      .join("");
+  }
+
+  function addImageUrlsFromInput(prefix) {
+    const input = $(`${prefix}ImageUrlInput`);
+    if (!input) return 0;
+    const raw = input.value.trim();
+    if (!raw) return 0;
+    const parts = raw
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let added = 0;
+    parts.forEach((u) => {
+      if (addDraftImageUrl(prefix, u)) added += 1;
+    });
+    input.value = "";
+    refreshDraftImagesGrid(prefix);
+    if (added > 0) {
+      const total = (state.productDraftImages[prefix] || []).length;
+      const statusEl = $(`${prefix}UploadStatus`);
+      if (statusEl) {
+        statusEl.style.color = "var(--green)";
+        statusEl.textContent = `✔ ${total} photo(s) ready to save (Photo #1 is Cover).`;
+      }
+      toast(`Added ${added} photo URL(s)!`);
+    } else if ((state.productDraftImages[prefix] || []).length >= MAX_PRODUCT_IMAGES) {
+      toast(`Maximum ${MAX_PRODUCT_IMAGES} photos allowed per product.`, "error");
+    }
+    return added;
+  }
+
+  function renderImageUploadField(prefix, initialImages = []) {
+    const list = initDraftImages(prefix, initialImages);
     return `
-      <div>
-        <label class="field-label">Product Photo</label>
-        <div class="upload-preview-row">
-          <img src="${esc(safeUrl)}" id="${prefix}ImagePreview" class="upload-preview-img" alt="Preview" />
-          <div style="flex:1; display:grid; gap:6px;">
-            <input type="file" id="${prefix}ImageFile" accept=".png,.jpg,.jpeg,.webp,.svg,image/*" />
-            <input type="text" class="field-input" id="${prefix}ImageUrl" value="${esc(safeUrl)}" placeholder="Uploaded image URL" />
-            <div id="${prefix}UploadStatus" class="muted-text" style="font-size:0.78rem;">Select a photo (auto-compressed for fast upload).</div>
+      <div class="multi-upload-box">
+        <div class="multi-upload-head">
+          <label class="field-label" style="margin-bottom:0;">Product Photos (up to ${MAX_PRODUCT_IMAGES})</label>
+          <span id="${prefix}PhotoCount" class="photo-count-pill">${list.length}/${MAX_PRODUCT_IMAGES} added</span>
+        </div>
+        <div id="${prefix}ImagesGrid" class="multi-upload-grid"></div>
+        <div class="multi-upload-controls">
+          <input type="file" id="${prefix}ImageFile" accept=".png,.jpg,.jpeg,.webp,.svg,image/*" multiple />
+          <div class="multi-url-row">
+            <input type="text" class="field-input" id="${prefix}ImageUrlInput" placeholder="Or paste image URL(s) and click + Add URL" />
+            <button type="button" class="btn btn-sm btn-secondary" data-add-img-url="${prefix}">+ Add URL</button>
+          </div>
+          <div id="${prefix}UploadStatus" class="muted-text" style="font-size:0.78rem;">
+            ${list.length ? `✔ ${list.length} photo(s) loaded. Add more or reorder Cover #1.` : "Select 1 or multiple photos (auto-compressed for fast upload)."}
           </div>
         </div>
       </div>
@@ -1709,62 +1818,94 @@
     }
   }
 
-  function startImageUpload(file, prefix) {
+  function startMultipleImageUploads(fileList, prefix) {
+    const filesAll = Array.from(fileList || []).filter(Boolean);
+    if (!filesAll.length) return Promise.resolve([]);
+    const existingCount = (state.productDraftImages[prefix] || []).length;
+    const remainingSlots = Math.max(0, MAX_PRODUCT_IMAGES - existingCount);
+    if (remainingSlots <= 0) {
+      toast(`Maximum ${MAX_PRODUCT_IMAGES} photos allowed per product.`, "error");
+      return Promise.resolve([]);
+    }
+    const files = filesAll.slice(0, remainingSlots);
+    if (filesAll.length > remainingSlots) {
+      toast(`Only ${remainingSlots} more photo slot(s) available (max ${MAX_PRODUCT_IMAGES}).`);
+    }
+
     const form = $(prefix === "np" ? "addProductForm" : "editProductForm");
     const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
-    const origBtnText = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn && !submitBtn.dataset.origLabel) {
+      submitBtn.dataset.origLabel = submitBtn.textContent;
+    }
     const statusEl = $(`${prefix}UploadStatus`);
 
     if (submitBtn) {
       submitBtn.disabled = true;
-      submitBtn.textContent = "Uploading photo...";
-    }
-    if (statusEl) {
-      statusEl.style.color = "var(--muted)";
-      statusEl.textContent = "Compressing & uploading photo...";
+      submitBtn.textContent = `Uploading 1 of ${files.length}...`;
     }
 
     const job = (async () => {
+      const uploadedUrls = [];
+      let failedCount = 0;
       try {
-        const { filename, dataUrl } = await compressAndReadDataUrl(file);
-        const res = await api("/api/supplier/upload", {
-          method: "POST",
-          body: { filename, data_url: dataUrl },
-        });
-        const urlInput = $(`${prefix}ImageUrl`);
-        const prev = $(`${prefix}ImagePreview`);
-        if (urlInput) urlInput.value = res.url;
-        if (prev) prev.src = res.url;
-        if (statusEl) {
-          statusEl.style.color = "var(--green)";
-          statusEl.textContent = "✔ Photo uploaded! Ready to save.";
+        for (let i = 0; i < files.length; i += 1) {
+          const f = files[i];
+          if (statusEl) {
+            statusEl.style.color = "var(--muted)";
+            statusEl.textContent = `Compressing & uploading photo ${i + 1} of ${files.length}...`;
+          }
+          if (submitBtn) {
+            submitBtn.textContent = `Uploading ${i + 1} of ${files.length}...`;
+          }
+          try {
+            const { filename, dataUrl } = await compressAndReadDataUrl(f);
+            const res = await api("/api/supplier/upload", {
+              method: "POST",
+              body: { filename, data_url: dataUrl },
+            });
+            if (!$(prefix === "np" ? "addProductForm" : "editProductForm")) {
+              return uploadedUrls;
+            }
+            addDraftImageUrl(prefix, res.url);
+            uploadedUrls.push(res.url);
+            refreshDraftImagesGrid(prefix);
+          } catch (err) {
+            failedCount += 1;
+            toast(`${f.name || "Photo"}: ${err.message}`, "error");
+          }
         }
-        toast("Photo uploaded! Click Publish/Save to keep it.");
-        return res.url;
-      } catch (err) {
+        const totalNow = (state.productDraftImages[prefix] || []).length;
         if (statusEl) {
-          statusEl.style.color = "var(--red)";
-          statusEl.textContent = `Upload failed: ${err.message}`;
+          if (uploadedUrls.length > 0 && failedCount === 0) {
+            statusEl.style.color = "var(--green)";
+            statusEl.textContent = `✔ ${totalNow} photo(s) ready to save (Photo #1 is Cover).`;
+          } else if (uploadedUrls.length > 0) {
+            statusEl.style.color = "var(--amber)";
+            statusEl.textContent = `⚠ Uploaded ${uploadedUrls.length}, ${failedCount} failed. ${totalNow} photo(s) ready.`;
+          } else {
+            statusEl.style.color = "var(--red)";
+            statusEl.textContent = "Upload failed. Try another image under 2 MB.";
+          }
         }
-        toast(err.message, "error");
-        throw err;
+        if (uploadedUrls.length > 0) {
+          toast(`Uploaded ${uploadedUrls.length} photo(s)! Click Publish/Save to keep them.`);
+        }
+        return uploadedUrls;
       } finally {
-        if (state.pendingUpload === job) {
-          state.pendingUpload = null;
-        }
-        if (submitBtn) {
+        state.pendingUploads = state.pendingUploads.filter((p) => p !== job);
+        if (!state.pendingUploads.length && submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = origBtnText;
+          submitBtn.textContent = submitBtn.dataset.origLabel || "Save";
         }
       }
     })();
 
-    state.pendingUpload = job;
+    state.pendingUploads.push(job);
     return job;
   }
 
   function openAddProductModal() {
-    state.pendingUpload = null;
+    state.pendingUploads = [];
     const defaultCat = state.categories[0]?.slug || "women-ethnic";
     openModal(
       "Add New Catalog Product",
@@ -1801,7 +1942,7 @@
           <label class="field-label">Fabric / Material</label>
           <input class="field-input" id="npFabric" value="Pure Cotton Blend" />
         </div>
-        ${renderImageUploadField("np")}
+        ${renderImageUploadField("np", [])}
         <div>
           <label class="field-label">Description</label>
           <textarea class="field-input" id="npDesc" rows="3" required>Premium supplier-direct catalog item with easy returns.</textarea>
@@ -1810,11 +1951,12 @@
       </form>
       `
     );
+    refreshDraftImagesGrid("np");
   }
 
   function openEditProductModal(prod) {
-    state.pendingUpload = null;
-    const currentImg = (prod.images && prod.images[0]) || "/api/placeholder/product-default.svg";
+    state.pendingUploads = [];
+    const currentImgs = Array.isArray(prod.images) ? prod.images : [];
     openModal(
       `Edit ${prod.code}`,
       `
@@ -1848,11 +1990,12 @@
             </select>
           </div>
         </div>
-        ${renderImageUploadField("ep", currentImg)}
+        ${renderImageUploadField("ep", currentImgs)}
         <button type="submit" class="btn btn-primary">Save Changes</button>
       </form>
       `
     );
+    refreshDraftImagesGrid("ep");
   }
 
   // ---------------------------------------------------------------------------
@@ -1925,12 +2068,38 @@
       }
 
       const target = e.target.closest(
-        "[data-auth-tab], [data-sup-view], [data-jump-low-stock], [data-cat-filter], [data-ord-filter], [data-ret-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item], [data-view-order-item], [data-print-order-item], [data-req-action], [data-open-refund-req], [data-open-refund-order], [data-close-modal]"
+        "[data-auth-tab], [data-sup-view], [data-jump-low-stock], [data-cat-filter], [data-ord-filter], [data-ret-filter], [data-edit-sup-prod], [data-del-sup-prod], [data-advance-order-item], [data-view-order-item], [data-print-order-item], [data-req-action], [data-open-refund-req], [data-open-refund-order], [data-add-img-url], [data-set-cover-img], [data-remove-draft-img], [data-close-modal]"
       );
       if (!target) return;
 
       if (target.dataset.closeModal) {
         closeModal();
+        return;
+      }
+      if (target.dataset.addImgUrl) {
+        addImageUrlsFromInput(target.dataset.addImgUrl);
+        return;
+      }
+      if (target.dataset.setCoverImg) {
+        const prefix = target.dataset.setCoverImg;
+        const idx = Number(target.dataset.imgIdx);
+        const list = state.productDraftImages[prefix] || [];
+        if (idx > 0 && idx < list.length) {
+          const [picked] = list.splice(idx, 1);
+          list.unshift(picked);
+          refreshDraftImagesGrid(prefix);
+          toast("Updated main cover photo (#1).");
+        }
+        return;
+      }
+      if (target.dataset.removeDraftImg) {
+        const prefix = target.dataset.removeDraftImg;
+        const idx = Number(target.dataset.imgIdx);
+        const list = state.productDraftImages[prefix] || [];
+        if (idx >= 0 && idx < list.length) {
+          list.splice(idx, 1);
+          refreshDraftImagesGrid(prefix);
+        }
         return;
       }
 
@@ -2057,12 +2226,13 @@
           nextInput.focus();
           nextInput.setSelectionRange(selStart, selStart);
         }
-      } else if (e.target.id === "npImageUrl") {
-        const prev = $("npImagePreview");
-        if (prev) prev.src = e.target.value.trim() || "/api/placeholder/product-default.svg";
-      } else if (e.target.id === "epImageUrl") {
-        const prev = $("epImagePreview");
-        if (prev) prev.src = e.target.value.trim() || "/api/placeholder/product-default.svg";
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.target.id === "npImageUrlInput" || e.target.id === "epImageUrlInput")) {
+        e.preventDefault();
+        addImageUrlsFromInput(e.target.id.startsWith("np") ? "np" : "ep");
       }
     });
 
@@ -2073,10 +2243,12 @@
       } else if (e.target.id === "epCategory") {
         const subEl = $("epSubcategory");
         if (subEl) subEl.innerHTML = renderSubcategoryOptions(e.target.value);
-      } else if (e.target.id === "npImageFile" && e.target.files[0]) {
-        startImageUpload(e.target.files[0], "np");
-      } else if (e.target.id === "epImageFile" && e.target.files[0]) {
-        startImageUpload(e.target.files[0], "ep");
+      } else if (e.target.id === "npImageFile" && e.target.files?.length) {
+        startMultipleImageUploads(e.target.files, "np");
+        e.target.value = "";
+      } else if (e.target.id === "epImageFile" && e.target.files?.length) {
+        startMultipleImageUploads(e.target.files, "ep");
+        e.target.value = "";
       } else if (e.target.id === "lowStockThresholdInput") {
         const val = Math.max(0, Math.min(1000, Math.round(Number(e.target.value || 0))));
         const cleanVal = Number.isNaN(val) ? 10 : val;
@@ -2204,7 +2376,13 @@
       if (e.target.id === "addProductForm") {
         e.preventDefault();
         try {
-          if (state.pendingUpload) await state.pendingUpload;
+          while (state.pendingUploads.length) {
+            await Promise.allSettled([...state.pendingUploads]);
+          }
+          addImageUrlsFromInput("np");
+          const finalImages = (state.productDraftImages.np || []).length
+            ? [...state.productDraftImages.np]
+            : [DEFAULT_PRODUCT_PLACEHOLDER];
           await api("/api/supplier/products", {
             method: "POST",
             body: {
@@ -2218,7 +2396,7 @@
               sizes: $("npSizes").value,
               colors: $("npColors").value,
               fabric: $("npFabric").value.trim(),
-              images: [$("npImageUrl").value.trim() || "/api/placeholder/product-default.svg"],
+              images: finalImages,
               description: $("npDesc").value.trim(),
             },
           });
@@ -2235,7 +2413,13 @@
         e.preventDefault();
         const pid = e.target.dataset.prodId;
         try {
-          if (state.pendingUpload) await state.pendingUpload;
+          while (state.pendingUploads.length) {
+            await Promise.allSettled([...state.pendingUploads]);
+          }
+          addImageUrlsFromInput("ep");
+          const finalImages = (state.productDraftImages.ep || []).length
+            ? [...state.productDraftImages.ep]
+            : [DEFAULT_PRODUCT_PLACEHOLDER];
           await api(`/api/supplier/products/${pid}`, {
             method: "PATCH",
             body: {
@@ -2246,7 +2430,7 @@
               mrp: Number($("epMrp").value),
               stock: Number($("epStock").value),
               is_active: $("epActive").value === "1",
-              images: [$("epImageUrl").value.trim() || "/api/placeholder/product-default.svg"],
+              images: finalImages,
             },
           });
           closeModal();

@@ -49,6 +49,7 @@ _API_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 UPLOAD_DIR = Path("/tmp/uploads") if IS_VERCEL else (BASE_DIR / "static" / "uploads")
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_PRODUCT_IMAGES = 10
 
 PINCODE_REGIONS = {
     "1": ("North India Zone", 3),
@@ -489,12 +490,28 @@ def _build_upi_payment_entries(
 
 def _normalize_product_images(raw: Any) -> list[str]:
     if isinstance(raw, str):
-        imgs = [s.strip() for s in raw.split(",") if s.strip()]
+        candidates = [s.strip() for s in re.split(r"[\n,]+", raw) if s.strip()]
     elif isinstance(raw, list):
-        imgs = [str(s).strip() for s in raw if str(s).strip()]
+        candidates = [str(s).strip() for s in raw if str(s).strip()]
     else:
-        imgs = []
-    return imgs or ["/api/placeholder/product-default.svg"]
+        candidates = []
+
+    seen: set[str] = set()
+    imgs: list[str] = []
+    placeholder = "/api/placeholder/product-default.svg"
+    for item in candidates:
+        if len(item) > 500:
+            raise ApiError(400, "Image URL is too long; upload photos using the photo picker.")
+        if item not in seen:
+            seen.add(item)
+            imgs.append(item)
+
+    non_placeholder = [u for u in imgs if u != placeholder]
+    if non_placeholder:
+        imgs = non_placeholder
+    if len(imgs) > MAX_PRODUCT_IMAGES:
+        raise ApiError(400, f"Maximum {MAX_PRODUCT_IMAGES} photos allowed per product.")
+    return imgs or [placeholder]
 
 
 def _json_loads(raw: str | None, default: Any) -> Any:

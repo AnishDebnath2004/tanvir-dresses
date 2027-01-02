@@ -2198,5 +2198,146 @@ class AfterSalesCancelReturnExchangeTests(unittest.TestCase):
                 srv.server_close()
 
 
+class MultiPhotoCatalogTests(unittest.TestCase):
+    def test_13_multi_photo_product_upload_and_gallery(self) -> None:
+        import backends
+        from server import create_server
+
+        uploaded_files: list[Path] = []
+        png_1x1 = (
+            "data:image/png;base64,"
+            + base64.b64encode(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            ).decode("ascii")
+        )
+        with (
+            patch.dict(os.environ, {"TANVIR_FORCE_SQLITE": "1"}, clear=False),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            tmp_db = Path(td) / "multiphotos.db"
+            srv = create_server(host="127.0.0.1", port=0, db_path=tmp_db)
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                seller = HttpClient(base_url)
+                st, _ = seller.request(
+                    "POST",
+                    "/api/auth/register",
+                    {
+                        "name": "Noor Fashion",
+                        "email": "noor.photos@example.com",
+                        "password": "Password123",
+                        "role": "supplier",
+                        "shop_name": "Noor Styles",
+                        "upi_id": "noorstyles@okicici",
+                    },
+                )
+                self.assertEqual(st, 201)
+
+                # Upload 4 separate photos via /api/supplier/upload
+                urls: list[str] = []
+                for idx in range(4):
+                    st, up = seller.request(
+                        "POST",
+                        "/api/supplier/upload",
+                        {"filename": f"look_{idx + 1}.png", "data_url": png_1x1},
+                    )
+                    self.assertEqual(st, 201)
+                    url = up["url"]
+                    urls.append(url)
+                    uploaded_files.append(api_handlers.UPLOAD_DIR / url.rsplit("/", 1)[-1])
+
+                # Create product with 3 photos + duplicate/placeholder cleanup
+                st, created = seller.request(
+                    "POST",
+                    "/api/supplier/products",
+                    {
+                        "title": "Mirrorwork Festive Lehenga",
+                        "category_slug": "women-ethnic",
+                        "subcategory": "Lehengas",
+                        "description": "Multi-angle boutique lehenga catalog listing.",
+                        "price": 1299,
+                        "mrp": 2499,
+                        "stock": 12,
+                        "sizes": ["S", "M", "L"],
+                        "colors": ["Wine", "Emerald"],
+                        "images": [urls[0], "/api/placeholder/product-default.svg", urls[1], urls[0], urls[2]],
+                    },
+                )
+                self.assertEqual(st, 201)
+                prod = created["product"]
+                pid = prod["id"]
+                self.assertEqual(prod["images"], [urls[0], urls[1], urls[2]])
+
+                # Storefront listing, product detail, supplier dashboard, and image bytes all serve all photos
+                buyer = HttpClient(base_url)
+                st, list_res = buyer.request("GET", "/api/products?q=Mirrorwork")
+                self.assertEqual(st, 200)
+                self.assertEqual(list_res["products"][0]["images"], [urls[0], urls[1], urls[2]])
+
+                st, detail_res = buyer.request("GET", f"/api/products/{pid}")
+                self.assertEqual(st, 200)
+                self.assertEqual(detail_res["product"]["images"], [urls[0], urls[1], urls[2]])
+
+                for u in urls[:3]:
+                    img_st, img_bytes = buyer.request("GET", u)
+                    self.assertEqual(img_st, 200)
+                    self.assertTrue(len(img_bytes) > 10)
+
+                # Seller adds photo 4 as new Cover (#1) & reorders via PATCH
+                new_order = [urls[3], urls[1], urls[2], urls[0]]
+                st, patched = seller.request(
+                    "PATCH",
+                    f"/api/supplier/products/{pid}",
+                    {"images": new_order},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(patched["product"]["images"], new_order)
+
+                st, detail_after = buyer.request("GET", f"/api/products/{pid}")
+                self.assertEqual(st, 200)
+                self.assertEqual(detail_after["product"]["images"], new_order)
+
+                # Reject more than MAX_PRODUCT_IMAGES (10)
+                too_many = [f"/static/uploads/fake-{i}.png" for i in range(11)]
+                st, err_res = seller.request(
+                    "PATCH",
+                    f"/api/supplier/products/{pid}",
+                    {"images": too_many},
+                )
+                self.assertEqual(st, 400)
+                self.assertIn("Maximum 10 photos", err_res["error"])
+
+                # _normalize_product_row prefers updated images_json over stale images field
+                norm = backends._normalize_product_row(
+                    {
+                        "id": 1,
+                        "seller_id": 1,
+                        "price": 499,
+                        "mrp": 999,
+                        "images": [urls[0]],
+                        "images_json": json.dumps(new_order),
+                    }
+                )
+                self.assertEqual(json.loads(norm["images_json"]), new_order)
+
+                # Frontend assets include multi-photo uploader & gallery controls
+                _, sup_js = buyer.request("GET", "/static/js/supplier.js")
+                sup_text = sup_js.decode("utf-8")
+                self.assertIn("startMultipleImageUploads", sup_text)
+                self.assertIn("multiple />", sup_text)
+
+                _, app_js = buyer.request("GET", "/static/js/app.js")
+                app_text = app_js.decode("utf-8")
+                self.assertIn("detail-thumbs-row", app_text)
+                self.assertIn("data-pick-image", app_text)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                for p in uploaded_files:
+                    p.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

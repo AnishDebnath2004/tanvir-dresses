@@ -151,7 +151,9 @@ def _normalize_product_row(row: Any) -> dict[str, Any]:
         ("sizes_json", "sizes", ["Free Size"]),
         ("colors_json", "colors", ["Default"]),
     ):
-        if list_col in d and isinstance(d[list_col], list):
+        if json_col in d and d.get(json_col) not in (None, ""):
+            parsed = _parse_json_list(d.get(json_col), fallback)
+        elif list_col in d and isinstance(d[list_col], list):
             parsed = d[list_col]
         else:
             parsed = _parse_json_list(d.get(json_col), fallback)
